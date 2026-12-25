@@ -3,9 +3,20 @@ import json
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import remix
+
+
+@pytest.fixture(autouse=True)
+def _own_data(tmp_path, monkeypatch):
+    """Never the real data/: looking for walls and resolving them rewrites the requests, the stuck log
+    and the inbox."""
+    monkeypatch.setattr(remix.config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(remix, "REQUESTS_FILE", tmp_path / "demo_requests.jsonl")
+    monkeypatch.setattr(remix, "CLEARED_FILE", tmp_path / "remix_cleared.jsonl")
 
 
 def test_campaign_games_are_real():
@@ -152,6 +163,9 @@ class _FakeSession:
     def teleop_step(self, mask):
         self.steps += 1
 
+    def teleop_wait(self):
+        pass
+
 
 def _smb_req(death_x=771):
     return {"game": "smb", "level_label": "1-3", "death_x": death_x}
@@ -167,6 +181,13 @@ def test_no_input_never_auto_wins():
     fake = _FakeSession([(0, False, False)] * 6000)     # you never touch the controls
     outcome = remix._play_wall(fake, _smb_game(), _smb_req())[0]
     assert outcome == "afk"                              # not "win"
+
+
+def test_the_game_stands_still_until_you_take_control():
+    # 4-2 x=2990: left running, an enemy had you one second after the drop-in.
+    fake = _FakeSession([(0, False, False)] * 500 + [(0, False, True)])
+    assert remix._play_wall(fake, _smb_game(), _smb_req())[0] == "skip"
+    assert fake.steps <= 1                               # one frame, to draw the picture
 
 
 def test_esc_before_taking_control_skips():
@@ -209,8 +230,7 @@ def test_resolve_marks_stuck_remediated_so_wall_does_not_requeue(tmp_path, monke
     stuck = data / "stuck.json"
     stuck.write_text(json.dumps([
         {"game": "smb", "level_label": "3-4", "death_bucket": 32, "deaths": 60,
-         "last_death_x": 525, "frontier_at_first": 288, "remediated": False,
-         "captured_states": []},
+         "last_death_x": 525, "last_at": 1.0, "remediated": False, "captured_states": []},
     ]))
     reqs = data / "demo_requests.jsonl"
     req = {"game": "smb", "level_label": "3-4", "death_bucket": 32, "death_x": 525,
@@ -228,7 +248,6 @@ def test_resolve_marks_stuck_remediated_so_wall_does_not_requeue(tmp_path, monke
     rows = json.loads(stuck.read_text())
     assert rows[0]["remediated"] is True
     assert rows[0]["deaths"] == 0
-    assert remix._still_stuck_on_level("smb", "3-4") is False
     assert remix._discover_walls(["smb"]) == []
     # open_walls must not re-offer from leftover history either
     assert all(w["level_label"] != "3-4" for w in remix._open_walls(["smb"], persist=False))
@@ -268,7 +287,8 @@ def test_discover_walls_from_stuck_json(tmp_path, monkeypatch):
     (ck / "furthest.json").write_text('{"label":"2-2","progress":160}')
     (ck / "2_2.state").write_bytes(b"CK")
     (data / "stuck.json").write_text(json.dumps([
-        {   # behind frontier — must not surface
+        {   # old history, from before the log kept dates — must not surface
+            "game": "smb",
             "level_label": "1-3",
             "death_bucket": 17,
             "deaths": 87,
@@ -277,10 +297,12 @@ def test_discover_walls_from_stuck_json(tmp_path, monkeypatch):
             "captured_states": [],
         },
         {
+            "game": "smb",
             "level_label": "2-3",
             "death_bucket": 67,
             "deaths": 43,
             "last_death_x": 1085,
+            "last_at": 1.0,
             "remediated": False,
             "captured_states": [],
         },
@@ -313,7 +335,7 @@ def test_open_walls_discovers_games_without_explicit_requests(tmp_path, monkeypa
     }) + "\n")
     (data / "stuck.json").write_text(json.dumps([
         {"game": "smb", "level_label": "3-4", "death_bucket": 32, "deaths": 44,
-         "last_death_x": 525, "remediated": False, "captured_states": []},
+         "last_death_x": 525, "last_at": 1.0, "remediated": False, "captured_states": []},
     ]))
     (data / "remix_cleared.jsonl").write_text(json.dumps({
         "game": "smb", "level_label": "3-4", "death_bucket": 32, "death_x": 525,
@@ -366,8 +388,8 @@ def test_discover_requeues_when_still_stuck(tmp_path, monkeypatch):
         "game": "zelda", "level_label": "overworld #121", "death_bucket": 178, "death_x": 2857,
     }) + "\n")
     (data / "stuck.json").write_text(json.dumps([
-        {"level_label": "overworld #121", "death_bucket": 178, "deaths": 57,
-         "last_death_x": 2857, "remediated": False, "captured_states": []},
+        {"game": "zelda", "level_label": "overworld #121", "death_bucket": 178, "deaths": 57,
+         "last_death_x": 2857, "last_at": 1.0, "remediated": False, "captured_states": []},
     ]))
     (data / "solutions.jsonl").write_text("")   # cleared but teach never banked
     monkeypatch.setattr(remix.config, "DATA_DIR", data)
@@ -430,7 +452,7 @@ def test_discover_smb_lost_wall_with_game_field(tmp_path, monkeypatch):
         "death_bucket": 66,
         "deaths": 12,
         "last_death_x": 1057,
-        "frontier_at_first": 3152,
+        "last_at": 1.0,
         "remediated": False,
         "captured_states": [],
     }]))
@@ -452,10 +474,12 @@ def test_discover_zelda_uses_teleop_state(tmp_path, monkeypatch):
     zelda_states.mkdir(parents=True)
     (zelda_states / "teleop_121.state").write_bytes(b"Z")
     (data / "stuck.json").write_text(json.dumps([{
+        "game": "zelda",
         "level_label": "overworld #121",
         "death_bucket": 182,
         "deaths": 27,
         "last_death_x": 2921,
+        "last_at": 1.0,
         "remediated": False,
         "captured_states": [],
     }]))
@@ -725,6 +749,30 @@ def test_teach_game_respects_the_per_game_cap():
         open_walls=lambda games: [{"game": "smb", "level_label": "3-4", "death_x": 525}],
         resolve=lambda req: None)
     assert taught == remix.MAX_WALLS_PER_GAME
+
+
+def test_remix_starts_where_he_has_already_asked(monkeypatch):
+    # You can start at once: scouting is for the games he hasn't asked about.
+    calls = []
+    monkeypatch.setattr(remix, "_open_walls", lambda games, **_: [
+        {"game": "zelda", "level_label": "overworld #121", "death_x": 3436}] * ("zelda" in games))
+    monkeypatch.setattr(remix, "_scout", lambda g, n: calls.append(f"scout {g}") or "1-1")
+    monkeypatch.setattr(remix, "_teach_game", lambda g, **_: calls.append(f"teach {g}") or 0)
+    monkeypatch.setattr(remix, "_scoreboard", lambda games, taught: None)
+    remix.main(["--only", "smb,zelda"])
+    assert calls == ["teach zelda", "scout smb", "teach smb"]
+
+
+def test_remix_leaves_out_a_game_he_cannot_be_shown_yet(monkeypatch, capsys):
+    # Phantasy Star's progress counts the tiles walked since the program started, so a demo can neither
+    # reach his "wall" nor be checked afterwards.
+    calls = []
+    monkeypatch.setattr(remix, "_scout", lambda g, n: calls.append(g) or "1-1")
+    monkeypatch.setattr(remix, "_teach_game", lambda g, **_: calls.append(g) or 0)
+    monkeypatch.setattr(remix, "_scoreboard", lambda games, taught: None)
+    remix.main(["--only", "smb,psii"])
+    assert calls == ["smb", "smb"]
+    assert "psii" in capsys.readouterr().out
 
 
 # --- one emulator per process: teach window vs re-scout / approach -----------------------

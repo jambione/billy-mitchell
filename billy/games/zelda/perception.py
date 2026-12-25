@@ -268,10 +268,13 @@ def build_scene(ram: bytes, frame: int = 0, rgb=None) -> Scene:
     items = read_ground_items(ram)
     current_level = _u8(ram, 16)
     keys_held = _u8(ram, 1646)
+    # While the picture scrolls, the room number goes back to the old room for half a second; the one
+    # he's going to is steady.
+    room = _u8(ram, 236 if _u8(ram, 18) == 7 else 235)
     dungeon = None
     if current_level > 0:
         from .dungeon import read_dungeon_state
-        dungeon = read_dungeon_state(ram, room_id=_u8(ram, 235), keys_held=keys_held)
+        dungeon = read_dungeon_state(ram, room_id=room, keys_held=keys_held)
 
     return Scene(
         frame=frame,
@@ -280,7 +283,7 @@ def build_scene(ram: bytes, frame: int = 0, rgb=None) -> Scene:
         direction=_u8(ram, 152),
         game_mode=_u8(ram, 18),
         current_level=current_level,
-        map_location=_u8(ram, 235),
+        map_location=room,
         next_location=_u8(ram, 236),
         health=health,
         max_hearts=max_hearts,

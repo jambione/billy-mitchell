@@ -17,6 +17,7 @@ LESSONS_FILE = DATA_DIR / "lessons.jsonl"
 SOLUTIONS_FILE = DATA_DIR / "solutions.jsonl"   # position-keyed solution cache (the policy)
 TAPES_FILE = DATA_DIR / "tapes.jsonl"           # whole-trajectory level replays (search→0)
 SKILLS_FILE = DATA_DIR / "skills.jsonl"         # transferable abstract tactics (cross-game)
+LESSON_PATHS_FILE = DATA_DIR / "lesson_paths.jsonl"   # death lessons as whole replayable paths
 METRICS_FILE = DATA_DIR / "metrics.jsonl"
 ROUTES_FILE = DATA_DIR / "routes.jsonl"         # discovered level topology (clears/warps/screens)
 CHECKPOINTS_DIR = DATA_DIR / "checkpoints"      # furthest level-start savestates (cross-session resume)
@@ -70,6 +71,12 @@ DEADEND_BACKTRACK = 4
 # dead-end memory + Phase-2 backtracking, not a blanket bias. Kept as a tunable knob.
 ELEVATION_TIEBREAK = 0.0
 MAX_BUCKET_VISITS = int(os.environ.get("BILLY_MAX_BUCKET_VISITS", 8))  # same hazard N times w/o passing -> give up
+# Searches, or frames of play, in one life that got him no further than he had already been -> give up.
+# Some places are exempt from the limit above (pipe mouths, Zelda's screen edges), where he could search
+# for an hour, and he can walk in circles without searching at all. The most that still ended in
+# progress, over eight test runs in four games: 8 searches, 2,700 frames.
+MAX_VAIN_SEARCHES = 24
+MAX_VAIN_FRAMES = 60 * 60
 # Reachback verify: on an exact-key cache miss, a HIGH-reach entry banked a few buckets behind
 # (typically a human demo whose exact tile the live run never lands on) is clone-verified from
 # the CURRENT state and replayed only if it provably survives+advances. The verify is the gate.
@@ -90,6 +97,14 @@ EXPANDED_SEARCH = EXPANDED_FALLBACK   # back-compat alias
 # N worker subprocesses (one emulator each — stable-retro allows one per process) evaluate
 # search candidates concurrently. 0 = serial (default; the regression-guard baseline).
 PARALLEL_SEARCH = int(os.environ.get("BILLY_PARALLEL_SEARCH", "0"))
+
+# Ceiling on the frame-by-frame lift search, per death or live hazard (~4k frames per second). Without
+# one, a death at 1-3's lift could search for hours with the picture frozen.
+DEEP_SEARCH_FRAMES = int(os.environ.get("BILLY_DEEP_SEARCH_FRAMES", "80000"))
+
+# Practice after a clear: emulated frames spent looking for a faster run of the level just finished
+# (off-screen, ~4k frames per second; 0 turns it off). See knowledge/perfect.py.
+PRACTICE_FRAMES = int(os.environ.get("BILLY_PRACTICE", "40000"))
 
 # --- Skill distillation (cross-game transfer of banked maneuvers) ------------------------
 # Significant banked crossings are distilled into `sequence` Skills (exact plan + situation

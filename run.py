@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
               f"Billy will improvise with fallbacks (load a model to fix).")
     if args.fresh:
         for f in (config.LESSONS_FILE, config.SOLUTIONS_FILE, config.SKILLS_FILE,
-                  config.TAPES_FILE):
+                  config.TAPES_FILE, config.LESSON_PATHS_FILE):
             if f.exists():
                 f.unlink()
         print("[run] wiped prior lessons + solution cache + skills; Billy starts from scratch.")

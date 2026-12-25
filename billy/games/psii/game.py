@@ -21,6 +21,7 @@ class PsiiGame(Game):
     RETRO_GAME = "PhantasyStarII-Genesis-v0"
 
     TILE_CREDIT = 16     # progress units per newly-seen 16px tile (this visit)
+    takes_demos = False  # that credit lives in this object, not in the game: replaying a demo earns none
 
     def __init__(self) -> None:
         self.system = GenesisSystem(self.RETRO_GAME)

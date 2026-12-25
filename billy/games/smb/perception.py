@@ -10,6 +10,8 @@ References (SMB work-RAM map):
   0x03B8 player y (screen) 0x00B5 player y viewport (>1 => fell into a pit)
   0x0756 player size (0 small,1 big,2 fire) 0x075A lives  0x075E coins
   0x075F world  0x075C stage  0x0760 area   0x07F8-0x07FA time   0x07DD-0x07E2 score
+  0x00E7-0x00E8 address of the loaded map: 1-2 is one "area" (0x0760) but four maps, two of them
+                the same: main -> bonus room -> main -> exit
   enemies: alive 0x000F+slot, x page 0x006E+slot, x 0x0087+slot, y 0x00CF+slot  (slots 0-4)
   level tiles: 0x0500 region, read via tile_at() (page*13*16 + suby*16 + subx)
 """
@@ -22,6 +24,9 @@ GRID_ROWS = 13          # the 13 tile rows of the play area (suby 0..12)
 COL_BEHIND = 2          # tiles shown behind Mario
 COL_AHEAD = 10          # tiles shown ahead of Mario
 DYING_STATES = (0x06, 0x0B)
+GOAL_STATES = (0x04,)       # sliding down the flagpole: the level is won
+PIPE_STATES = (0x02, 0x03)  # being pulled into a pipe, sideways or down
+OPER_MODE, VICTORY_MODE = 0x0770, 2   # ...or, in a castle, the axe has been grabbed
 POWERUP_ID = 0x2E       # Enemy_ID of a power-up object (mushroom/flower) — a collectible, NOT a threat
 N_OBJECT_SLOTS = 6      # SMB has 6 object slots (0-4 enemies, 5 = special/power-up slot)
 
@@ -85,6 +90,10 @@ class Scene:
     ram: bytes = b""   # raw snapshot, kept so gap checks probe the true level
 
     # --- derived flags ------------------------------------------------------------------
+    @property
+    def map_address(self) -> int:
+        return self.ram[0xE7] | self.ram[0xE8] << 8 if len(self.ram) > 0xE8 else 0
+
     @property
     def on_ground(self) -> bool:
         return self.float_state == 0

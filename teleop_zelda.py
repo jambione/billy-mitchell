@@ -145,7 +145,7 @@ def cmd_play(args: argparse.Namespace) -> int:
 
     if args.bank:
         cache = SolutionCache(path=SOLUTIONS_FILE)
-        key = bank_demo(cache, start_obs, plan, result.end_progress)
+        key = bank_demo(cache, start_obs, plan, result.reach)
         print(f"[teleop] BANKED to {SOLUTIONS_FILE} at key {key} "
               f"(reach {result.end_progress}). Next autonomous run will replay it.")
     else:

@@ -180,6 +180,13 @@ class ZeldaGame(Game):
     def remix_dropin_ok(self, obs: Observation, req: dict) -> bool:
         return int(getattr(obs.raw, "map_location", 0)) < self._remix_target_screen(req, obs)
 
+    def remix_moved_on(self, start_key: tuple, end_key: tuple) -> bool:
+        return start_key != end_key
+
+    def remix_dropin_is_safe(self, obs: Observation, req: dict) -> bool:
+        """`progress` is a score here, not a place, so nowhere is "too close to the spot"."""
+        return self.remix_on_ground(obs) and self.remix_dropin_level_ok(obs, req)
+
     def remix_anchor_ok(self, source: str) -> bool:
         return True          # screen-keyed: the drop-in IS the screen entry
 
