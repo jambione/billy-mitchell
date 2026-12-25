@@ -19,6 +19,7 @@ import sys
 from billy import config, llm
 from billy.abstractions import BootError, Game
 from billy.director import Director
+from billy.games.metroid import MetroidGame
 from billy.games.smb import SmbGame
 from billy.games.smb_lost import SmbLostGame
 from billy.games.pixel import PixelPlatformerGame
@@ -29,7 +30,7 @@ from billy.games.zelda import ZeldaGame
 from billy.knowledge import KnowledgeBase, SkillLibrary
 
 GAMES = {"smb": SmbGame, "smb_lost": SmbLostGame, "zelda": ZeldaGame, "smw": SmwGame,
-         "pixel": PixelPlatformerGame, "shmup": ShmupGame, "psii": PsiiGame}
+         "pixel": PixelPlatformerGame, "shmup": ShmupGame, "psii": PsiiGame, "metroid": MetroidGame}
 
 
 def main(argv: list[str] | None = None) -> int:
