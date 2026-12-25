@@ -26,3 +26,6 @@ venv/
 __pycache__/
 *.pyc
 .runtime/
+
+# The bare console, compiled (billy/systems/nes/bare.py)
+.bare-*

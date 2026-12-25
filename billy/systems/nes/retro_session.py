@@ -22,6 +22,8 @@ import numpy as np
 import stable_retro as retro
 from stable_retro.data import Integrations
 
+from ...display import Display
+from ...sound import Sound, Speaker
 from . import controller
 
 RAM_SIZE = 0x800
@@ -45,6 +47,12 @@ class _Viewer:
 
     def __init__(self, scale: int = 3, controller_mod=None) -> None:
         import pyglet
+        # Retina: pyglet 2.1 reports window sizes in framebuffer pixels by default, so a frame
+        # drawn at our logical size fills only the bottom-left quarter. "stretch" keeps drawing
+        # (game + overlay) in logical units and scales it to the display. Older pyglet has no such
+        # option and already behaves this way.
+        with contextlib.suppress(Exception):
+            pyglet.options.dpi_scaling = "stretch"
         self._pyglet = pyglet
         self._c = controller_mod or controller   # button vocabulary (defaults to NES)
         self.window = None
@@ -53,6 +61,7 @@ class _Viewer:
         self._finish = False
         self._abort = False
         self._takeover = False    # T pressed: the human wants the controller (live demo)
+        self.speaker = Speaker()  # M turns the sound off and on
         self.joystick = None
         self._joy_map = _load_pad_map()
         # On-screen overlay (calibration prompts etc.): first line renders big/highlighted.
@@ -60,6 +69,7 @@ class _Viewer:
         self._overlay: tuple[str, ...] = ()
         self._overlay_key: tuple[str, ...] | None = None
         self._overlay_widgets: list = []
+        self._overlay_failed = False
 
     def _open_joystick(self) -> None:
         """Best-effort: open the first gamepad (e.g. 8Bitdo SN30 Pro) for teleop input.
@@ -173,7 +183,7 @@ class _Viewer:
                 self._KEYMAP[sym] = bit
         ENTER, ESC = key.ENTER, key.ESCAPE
 
-        TAKEOVER = key.T
+        TAKEOVER, MUTE = key.T, key.M
 
         @self.window.event
         def on_key_press(symbol, modifiers):
@@ -183,6 +193,8 @@ class _Viewer:
                 self._abort = True
             elif symbol == TAKEOVER:
                 self._takeover = True
+            elif symbol == MUTE:
+                self.speaker.toggle()
             elif symbol in self._KEYMAP:
                 self._keys.add(symbol)
 
@@ -217,8 +229,11 @@ class _Viewer:
         self._takeover = False
         self._abort = False
 
-    def show(self, frame: np.ndarray) -> None:
+    def show(self, frame: np.ndarray, paced: bool = False, sound: Sound | None = None) -> None:
+        """Put this in the window. `paced`: when it is time for it, in step with the display, and let it be heard."""
         h, w, _ = frame.shape
+        if paced and self.speaker.display is None:
+            self.speaker.display = Display()
         if self.window is None:
             self.window = self._pyglet.window.Window(
                 width=w * self.scale, height=h * self.scale, caption="Billy Mitchell", vsync=False)
@@ -233,6 +248,8 @@ class _Viewer:
         tex.blit(0, 0)
         if self._overlay:
             self._draw_overlay(w * self.scale, h * self.scale)
+        if paced:
+            self.speaker.frame(sound)
         self.window.flip()
 
     def set_overlay(self, lines) -> None:
@@ -243,6 +260,9 @@ class _Viewer:
         try:
             if self._overlay != self._overlay_key:
                 shapes, text = self._pyglet.shapes, self._pyglet.text
+                # pyglet 2.1 renamed Label's bold=True to weight="bold" (and raises on the old one)
+                bold = ({"bold": True} if str(self._pyglet.version).startswith(("1.", "2.0"))
+                        else {"weight": "bold"})
                 title, rest = self._overlay[0], self._overlay[1:]
                 band_h = 46 + 22 * len(rest)
                 widgets = [shapes.Rectangle(0, height - band_h, width, band_h,
@@ -250,7 +270,7 @@ class _Viewer:
                 widgets[0].opacity = 185
                 widgets.append(text.Label(
                     title, x=width // 2, y=height - 24, anchor_x="center", anchor_y="center",
-                    font_size=18, bold=True, color=(255, 220, 60, 255)))
+                    font_size=18, color=(255, 220, 60, 255), **bold))
                 for i, line in enumerate(rest):
                     widgets.append(text.Label(
                         line, x=width // 2, y=height - 48 - 22 * i,
@@ -267,14 +287,17 @@ class _Viewer:
             for wdg in self._overlay_widgets:
                 wdg.draw()
         except Exception as e:
-            # Never break the frame loop — but report once and stop retrying.
-            if self._overlay_key is not None or self._overlay_widgets:
+            # Never break the frame loop — but report once (a silent failure here hides the
+            # Remix "YOUR TURN" prompt, which reads as the game ignoring the player).
+            if not self._overlay_failed:
+                self._overlay_failed = True
                 print(f"[viewer] overlay draw failed ({type(e).__name__}: {e}) — "
                       f"banner disabled (terminal prompts still apply)")
             self._overlay_widgets, self._overlay_key = [], None
             self._overlay = ()
 
     def close(self) -> None:
+        self.speaker.close()
         if self.window is not None:
             with contextlib.suppress(Exception):
                 self.window.close()
@@ -336,7 +359,8 @@ class RetroSession:
             else:
                 raise
         self._viewer = _Viewer(controller_mod=self.controller) if render else None
-        self._show = render          # True only while executing committed (live) play
+        self.film = None             # a `watching.Film`: what he does goes in there, for whoever wants to watch
+        self._show = True            # False while frames belong to a search, not to live play
         self._realtime = render and os.environ.get("BILLY_TURBO", "0") != "1"
         # Map our controller button names -> stable-retro action-vector indices.
         # env.buttons looks like ['B', None, 'SELECT', 'START', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'A'].
@@ -349,6 +373,12 @@ class RetroSession:
         self._slots: dict[int, bytes] = {}
         self._done = False
         self._started = False
+
+    # --- being watched ------------------------------------------------------------------
+    @property
+    def watched(self) -> bool:
+        """Does this one have a window of its own? (One opened on the game later plays the film: `billy/watching.py`)"""
+        return self._viewer is not None
 
     # --- teleop (human-in-the-loop demo capture) ----------------------------------------
     def ensure_viewer(self) -> bool:
@@ -435,6 +465,17 @@ class RetroSession:
             self._show, self._realtime = prev_show, prev_rt
         self._refresh_ram()
 
+    def teleop_wait(self) -> None:
+        """One frame's time with the game standing still, for a human who isn't ready yet: the window
+        keeps its picture and still answers the keys."""
+        if self._viewer is None:
+            return
+        prev, self._realtime = self._realtime, True
+        try:
+            self._display()
+        finally:
+            self._realtime = prev
+
     @contextlib.contextmanager
     def search_mode(self):
         """Within this block, stepped frames are NOT displayed — micro-search stays invisible."""
@@ -444,6 +485,34 @@ class RetroSession:
             yield
         finally:
             self._show = prev
+
+    _held = None          # (picture, when it was last drawn) while Billy works something out
+
+    @contextlib.contextmanager
+    def thinking(self, lines):
+        """Seconds of off-screen work: hide its frames like `search_mode`, but keep the last picture up
+        with a banner saying what he's doing, and keep the window responding."""
+        watched = self._viewer is not None and self._show and self._rgb is not None
+        if watched:
+            self._viewer.set_overlay(lines)
+            self._held = (self._rgb.copy(), 0.0)
+            self._redraw_held()
+        try:
+            with self.search_mode():
+                yield
+        finally:
+            self._held = None
+            if watched:
+                self._viewer.set_overlay(None)
+
+    def _redraw_held(self) -> None:
+        if self._held is not None and time.monotonic() - self._held[1] > 0.1:
+            self._held = (self._held[0], time.monotonic())
+            try:
+                self._viewer.show(self._held[0])
+            except Exception as e:
+                self._held = None       # practice matters more than the banner
+                print(f"[viewer] could not show the practice banner: {e}")
 
     # --- engine Session contract --------------------------------------------------------
     def reset(self) -> None:
@@ -475,6 +544,19 @@ class RetroSession:
                 self._step_once(action)
         self._refresh_ram()
 
+    def skim(self, plan) -> None:
+        """The same frames as `send_plan`, in a hurry, for trying things out: no picture is fetched, nobody watching
+        gets to see anything, and the memory is read once, at the end."""
+        env = self.env
+        for step in plan:
+            for player, buttons in enumerate(env.action_to_array(self._action_from_mask(step.buttons))):
+                env.em.set_button_mask(buttons, player)
+            for _ in range(step.frames):
+                env.em.step()
+            self._frame += step.frames
+        env.data.update_ram()
+        self._refresh_ram()
+
     def save_state(self, slot: int = 0) -> None:
         self._slots[slot] = self.env.em.get_state()
 
@@ -494,6 +576,7 @@ class RetroSession:
         return self.env.em.get_state()
 
     def restore(self, snapshot: bytes) -> None:
+        self._redraw_held()
         self.env.em.set_state(snapshot)
         self._refresh_ram()
 
@@ -530,15 +613,20 @@ class RetroSession:
             self._rgb = np.asarray(self.env.render())
         except Exception:
             self._rgb = None
-        if self._show and self._viewer is not None:
-            self._display()
+        if not self._show:
+            return
+        if self._viewer is not None:
+            self._display(self.sound())
 
-    def _display(self) -> None:
+    def sound(self) -> Sound:
+        """What the frame just played sounds like."""
+        return Sound(self.env.em.get_audio(), self.env.em.get_audio_rate())
+
+    def _display(self, sound: Sound | None = None) -> None:
+        """Put the game in our window, with the sound of a frame just played, at the console's own speed."""
         try:
             frame = self._rgb if self._rgb is not None else np.asarray(self.env.render())
-            self._viewer.show(frame)
-            if self._realtime:
-                time.sleep(1 / 60)
+            self._viewer.show(frame, paced=self._realtime, sound=sound)
         except Exception as e:
             # Disable display on a windowing failure but SAY SO — a silent kill here freezes
             # the window and eats all pad/keyboard input, which reads as "nothing works".
