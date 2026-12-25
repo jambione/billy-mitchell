@@ -90,6 +90,25 @@ class Decision:
     search_candidates: "list[Plan] | None" = None   # variants for danger-zone micro-search
 
 
+LONGEST_FALL = 200          # frames; whoever is up longer isn't falling (a vine, or a view that can't tell)
+
+
+def in_the_air(obs: Observation) -> bool:
+    """Is it still open how this jump or fall ends? Swimming isn't."""
+    return not getattr(obs.raw, "on_ground", True) and not getattr(obs.raw, "swimming", False)
+
+
+def see_it_land(obs: Observation, go_on: "Callable[[Observation], Observation]") -> Observation:
+    """How a fall ends: on something, or in the pit. Whoever is "not dead yet" in mid-air hasn't survived anything.
+    `go_on` plays a few frames more and looks again."""
+    began, place = obs.frame, obs.level_key
+    for _ in range(LONGEST_FALL):                           # should the frames not be counted
+        if obs.dead or not in_the_air(obs) or obs.level_key != place or obs.frame - began >= LONGEST_FALL:
+            break
+        obs = go_on(obs)
+    return obs
+
+
 # --- the three layers -------------------------------------------------------------------
 class Controller(ABC):
     """An input device: the button set + name<->bitmask encoding."""

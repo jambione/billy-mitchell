@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import config, metrics
 from .abstractions import TRANSITION_BONUS as _TRANSITION_BONUS
-from .abstractions import Game, Observation, Plan, Step, plan_frames
+from .abstractions import LONGEST_FALL, Game, Observation, Plan, Step, in_the_air, plan_frames, see_it_land
 from .agents import billy, coach
 from .agents.rolling_memory import RollingGameMemory
 from .commentary import Commentator
@@ -100,6 +100,7 @@ def rollout_candidate(session, observe, reflex, game, plan: Plan,
             break   # verified up to the crossing; the tail is the NEXT area's problem
     reached = obs.progress
     detour = obs.progress < base_x
+    stood = None if in_the_air(obs) else obs     # where he last had his feet on something after the plan
     coasted = 0
     while coasted < settle and not obs.dead and not advanced:
         coast = reflex.advance_plan(obs)
@@ -107,12 +108,25 @@ def rollout_candidate(session, observe, reflex, game, plan: Plan,
         obs = observe()
         advanced = game.search_area_advance(start_level, obs.level_key)
         reached = max(reached, obs.progress)
+        stood = stood if in_the_air(obs) else obs
         coasted += max(1, plan_frames(coast))
         if coasted >= config.SEARCH_HORIZON_FRAMES and (
                 not detour or reached > base_x + min_progress):
             break
     if advanced:
         reached = base_x + _TRANSITION_BONUS
+
+    def go_on(obs: Observation) -> Observation:
+        session.send_plan(reflex.advance_plan(obs))
+        return observe()
+
+    # The budget can end in mid-air, and "not dead yet" isn't survived. If that fall kills him, the plan is good for as far
+    # as he last stood, where live play thinks again (the fatal jump may be the coast's own, a hazard further on), and for
+    # nothing at all if he never came down after it.
+    if not obs.dead and not advanced and see_it_land(obs, go_on).dead:
+        if stood is None:
+            return False, reached, obs.progress, obs.elevation
+        return True, stood.progress, stood.progress, stood.elevation
     return (not obs.dead), reached, obs.progress, obs.elevation
 
 
@@ -711,7 +725,7 @@ class Director:
             key = self._observe().level_key
             self.session.send_plan(found.move)
             obs = self._observe()
-            while (plan_frames(coast) < config.LEARN_HORIZON_FRAMES and not obs.dead
+            while (plan_frames(coast) < config.LEARN_HORIZON_FRAMES + in_the_air(obs) * LONGEST_FALL and not obs.dead
                    and obs.level_key == key and not self.game.leaving(obs)
                    and not (obs.progress > death_x and getattr(obs.raw, "on_ground", True))):
                 step = self.reflex.advance_plan(obs)

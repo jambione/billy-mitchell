@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...abstractions import Observation, Plan, Step
+from ...abstractions import Observation, Plan, Step, see_it_land
 from ...systems.nes import controller as C
 
 LIFT_LEVEL = "1-3"
@@ -102,6 +102,14 @@ def search_params() -> tuple[int, int, int]:
     return depth, beam, idle_max
 
 
+def _landed(session, observe, obs: Observation) -> Observation:
+    """Past the goal is no use if it is above the next pit."""
+    def go_on(_: Observation) -> Observation:
+        session.send_plan([Step(4, C.mask(C.RIGHT, C.B))])
+        return observe()
+    return see_it_land(obs, go_on)
+
+
 def verified_alive(session, observe, plan: Plan, *, goal_x: int = LIFT_GOAL_X) -> tuple[bool, int]:
     """Replay `plan` on a clone; True only if Mario finishes alive past goal_x."""
     snap = session.clone_state()
@@ -115,6 +123,7 @@ def verified_alive(session, observe, plan: Plan, *, goal_x: int = LIFT_GOAL_X) -
             obs = observe()
             best = max(best, obs.progress)
             coasted += 4
+        obs = _landed(session, observe, obs)
         ok = (not obs.dead and not getattr(obs.raw, "is_dying", False)
               and obs.progress >= goal_x)
     session.restore(snap)
@@ -144,9 +153,8 @@ def _rollout(session, observe, snap: bytes, moves: list[Move],
         obs = observe()
         best = max(best, obs.progress)
         coasted += 4
-    crossed = (not obs.dead and obs.progress >= goal_x
-               and obs.progress > start.progress + min_gain)
     progressed = (not obs.dead and obs.progress > start.progress + min_gain)
+    crossed = progressed and obs.progress >= goal_x and not _landed(session, observe, obs).dead
     return progressed, crossed, best
 
 
@@ -172,7 +180,8 @@ def _idle_sweep(session, observe, snap: bytes, goal_x: int,
             if not obs.dead and reach > best_reach:
                 best_reach = reach
                 best_plan = [Step(wait, C.NEUTRAL)]
-            if not obs.dead and obs.progress >= goal_x and reach > start.progress + min_gain:
+            if (not obs.dead and obs.progress >= goal_x and reach > start.progress + min_gain
+                    and not _landed(session, observe, obs).dead):
                 return [Step(wait, C.NEUTRAL)], reach, True
     session.restore(snap)
     observe()

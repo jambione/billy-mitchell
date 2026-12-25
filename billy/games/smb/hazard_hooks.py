@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 
-from ...abstractions import Observation, Plan, Step
+from ...abstractions import Observation, Plan, Step, in_the_air
 from ...hazard_hooks import HazardHooks
 from ...stuck_trainer import StuckRemedy
 from ...knowledge.cache import CacheEntry
@@ -94,6 +94,7 @@ def verified_pit_crossing(session, observe, plan: Plan, *, goal_x: int,
             best = max(best, obs.progress)
             coasted += 4
         ok = (not obs.dead
+              and not in_the_air(obs)
               and not getattr(obs.raw, "is_dying", False)
               and obs.progress >= goal_x
               and obs.progress > start_x + 8)

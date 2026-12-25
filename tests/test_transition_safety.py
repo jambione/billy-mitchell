@@ -137,3 +137,61 @@ def test_commit_unchanged_when_no_transition():
     assert sess.frames == 40
     # Chunked execution must RLE back to the exact original stream (tape-extend property).
     assert d._tape_record == plan
+
+
+# --- a fall counts once it is over ----------------------------------------------------------------------------
+class _Falling:
+    on_ground = False
+
+
+def _world(lands_at=None, dies_at=None, from_frame=10):
+    """He leaves the ground, and later comes down on something, or doesn't."""
+    sess = _Session()
+
+    def observe():
+        f = sess.frames
+        dead = dies_at is not None and f >= dies_at
+        obs = _obs(f, 100 + 2 * f, (0, 1, 2), dead=dead)
+        obs.raw = _Raw() if f < from_frame or lands_at is not None and f >= lands_at else _Falling()
+        return obs
+    return sess, observe
+
+
+def test_a_fall_that_ends_after_the_budget_is_still_a_death():
+    # 20 frames of jump and 50 of watching: at frame 70 he is on his way down the pit, and at 95 he is dead.
+    sess, observe = _world(dies_at=95)
+    survived, *_ = rollout_candidate(sess, observe, _Reflex(), _Game(), [Step(20, controller.RIGHT)], settle=50)
+    assert not survived
+
+
+def test_a_long_jump_that_lands_is_fine_and_is_judged_by_the_same_reach_as_before():
+    sess, observe = _world(lands_at=95)
+    survived, reached, end, _ = rollout_candidate(sess, observe, _Reflex(), _Game(), [Step(20, controller.RIGHT)], settle=50)
+    assert survived and sess.frames in range(95, 100)
+    assert reached == end == 100 + 2 * 72                    # where the budget ended: it is only about whether he lives
+
+
+def test_if_the_coast_jumps_to_its_death_the_plan_is_good_for_as_far_as_he_stood():
+    # The plan's jump lands at frame 30. At 60 the reflex, coasting, jumps into the next pit: that is for live play to do
+    # better, but the plan mustn't take the credit for how far he flew.
+    sess = _Session()
+
+    def observe():
+        f = sess.frames
+        obs = _obs(f, 100 + 2 * f, (0, 1, 2), dead=f >= 100)
+        obs.raw = _Falling() if 10 <= f < 30 or f >= 60 else _Raw()
+        return obs
+    survived, reached, end, _ = rollout_candidate(sess, observe, _Reflex(), _Game(), [Step(20, controller.RIGHT)], settle=50)
+    assert survived and reached == end == 100 + 2 * 56
+
+
+def test_whoever_is_on_the_ground_is_not_watched_any_longer():
+    sess, observe = _world(lands_at=0)
+    rollout_candidate(sess, observe, _Reflex(), _Game(), [Step(20, controller.RIGHT)], settle=50)
+    assert sess.frames == 72
+
+
+def test_someone_who_never_comes_down_is_not_watched_forever():
+    sess, observe = _world()                                 # swimming, or up a vine
+    survived, *_ = rollout_candidate(sess, observe, _Reflex(), _Game(), [Step(20, controller.RIGHT)], settle=50)
+    assert survived and sess.frames < 400

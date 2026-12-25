@@ -24,6 +24,7 @@ GRID_ROWS = 13          # the 13 tile rows of the play area (suby 0..12)
 COL_BEHIND = 2          # tiles shown behind Mario
 COL_AHEAD = 10          # tiles shown ahead of Mario
 DYING_STATES = (0x06, 0x0B)
+SWIMMING = 0x704
 GOAL_STATES = (0x04,)       # sliding down the flagpole: the level is won
 PIPE_STATES = (0x02, 0x03)  # being pulled into a pipe, sideways or down
 OPER_MODE, VICTORY_MODE = 0x0770, 2   # ...or, in a castle, the axe has been grabbed
@@ -97,6 +98,10 @@ class Scene:
     @property
     def on_ground(self) -> bool:
         return self.float_state == 0
+
+    @property
+    def swimming(self) -> bool:
+        return len(self.ram) > SWIMMING and self.ram[SWIMMING] != 0
 
     @property
     def is_dying(self) -> bool:
