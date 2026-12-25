@@ -8,8 +8,9 @@ in `walkthrough/`), **human demos** (teleop, or press **T** mid-run to take the 
 **RL sub-policies** at timing hazards. He has the personality of the real Billy Mitchell: cocky,
 boastful, never wrong, and quick to blame a "glitchy cartridge" when he dies.
 
-Playing today: **Super Mario Bros**, **SMB2-Japan (Lost Levels)**, **The Legend of Zelda** — and a
-**Super Mario World (SNES)** scaffold awaiting a ROM (same engine, second console).
+Playing today: **Super Mario Bros**, **SMB2-Japan (Lost Levels)**, and **The Legend of Zelda**,
+**Phantasy Star II (Genesis)** and **Metroid**, which he plays from start to finish
+[by their guides](#playing-by-the-guide-zelda-phantasy-star-ii-and-metroid) — and a **Super Mario World (SNES)** scaffold awaiting a ROM (same engine, another console).
 
 The emulator runs **in-process** via [stable-retro](https://github.com/Farama-Foundation/stable-retro)
 — no external process, no file IPC, and **deterministic state cloning** so Billy can plan invisibly.
@@ -35,8 +36,9 @@ Instead he learns a **position-keyed policy** the first time he sees each hazard
    death, and banks it (learn-from-death) — this is what advances the frontier.
 6. Because enemies move, a cached plan is **verified on a clone first**; if it's gone stale he
    live-searches with the enemy where it *actually* is now (replay-verify → live-search).
-7. When *everything* misses repeatedly, Billy **asks you for a demo** (`data/demo_requests.jsonl`) —
-   or you volunteer one live by pressing **T** in the watch window.
+7. When a spot keeps ending his lives and *everything* misses, Billy **asks you to show him** — only
+   the place that's stopping him now, and he drops the request once he gets past it himself. Run
+   `remix.py` to answer, or volunteer a demo live by pressing **T** in the watch window.
 
 The LLM (Billy + Coach) is consulted only for genuinely novel/stuck moments and persona — it is out
 of the hot loop. When consulted, it reads the situation-relevant walkthrough lines too.
@@ -142,8 +144,8 @@ BILLY_HEADLESS=1 .venv/bin/python run.py --attempts 10 --no-llm
 # Second game — SMB2-Japan, seeded with the SMB skills it carries forward:
 .venv/bin/python run.py --game smb_lost --seed-skills
 
-# Zelda — first run auto-ingests walkthrough/NES/zelda into route knowledge:
-.venv/bin/python run.py --game zelda --attempts 5 --no-llm
+# Zelda the old way, by search from one screen to the next (see below for playing it by the guide):
+.venv/bin/python run.py --game zelda --by-search --attempts 5 --no-llm
 
 # Wide searches across 4 emulator workers:
 BILLY_PARALLEL_SEARCH=4 BILLY_HEADLESS=1 .venv/bin/python run.py --attempts 6 --no-llm
@@ -153,14 +155,18 @@ BILLY_PARALLEL_SEARCH=4 BILLY_HEADLESS=1 .venv/bin/python run.py --attempts 6 --
 | Flag | Meaning |
 | --- | --- |
 | `--attempts N` | How many attempts to play (default 10). |
-| `--game smb\|smb_lost\|zelda\|smw` | Which title (default `smb`; `smw` needs its ROM — see STATUS.md). |
+| `--game smb\|smb_lost\|zelda\|metroid\|psii\|smw` | Which title (default `smb`; `smw` needs its ROM — see STATUS.md). |
 | `--no-llm` | Pure learning loop (reflex + cache + search), no LLM. Best first smoke test. |
 | `--no-guide` | Skip walkthrough ingestion/usage for this run. |
 | `--rl-sections` | Enable hazard-scoped RL sub-policies; they seed micro-search with a learned crossing that search verifies and the cache banks. Needs a trained model under `data/rl/` (see below). |
 | `--rl MODEL` | Use a whole-level PPO policy (a `.zip` from `train_rl.py`) as the reflex tier; the hand-crafted reflex stays the fallback at hazards. |
 | `--seed-skills` | Seed the SkillLibrary with SMB's transferable tactics (cross-game carry-forward). |
 | `--resume` | Start at the furthest level-start checkpoint saved by a previous session (`data/checkpoints/<game>/`) — the march toward game completion continues instead of replaying every solved level from the top. |
-| `--fresh` | Wipe learned solutions, skills, and lessons before starting. |
+| `--fresh` | Wipe learned solutions, skills, and lessons before starting. (`zelda`, `psii`, `metroid`: start over; what he knew is kept beside it.) |
+| `--skills` | List what Billy can do and in which games, and stop. |
+| `--from-start` | `zelda`, `psii`, `metroid`: the game from its beginning, with all he has learned (where he was is kept beside it). |
+| `--watch` · `--minutes N` | `zelda`, `psii` and `metroid`: open a window right away · stop after about N minutes. |
+| `--by-search` | `psii` only: explore by search instead of by the guide. |
 
 ### Environment knobs
 | Var | Effect |
@@ -174,6 +180,7 @@ BILLY_PARALLEL_SEARCH=4 BILLY_HEADLESS=1 .venv/bin/python run.py --attempts 6 --
 | `BILLY_DISTILL=0` | Disable skill distillation (banked maneuvers → transferable `sequence` skills). On by default. |
 | `BILLY_REACHBACK_MIN_GAIN=N` | Min px gain for reachback (clone-verified pickup of long solutions banked a few tiles behind). Default 200. |
 | `BILLY_AUTO_TRAIN=0` | Disable the between-attempt stuck trainer (offline search / quick section training / demo requests). |
+| `BILLY_SOUND=0.6` | How loud the game is in a window, from 0 (no sound) to 1. M in the window turns it off and on. |
 | `BILLY_CHAT_MODEL=id` | Pin the LM Studio chat model (default: auto-resolve whatever is loaded). |
 | `BILLY_PAD_*` | Per-run gamepad overrides (see `teleop.py calibrate` for the persistent map). |
 
@@ -199,8 +206,19 @@ One human playthrough of a wall becomes an exact cache entry + tape segment + di
 banks instantly and Billy resumes with it. **ESC** discards and rewinds. Dying banks nothing
 (his learn-from-death takes over). Clearing into the next level hands back automatically.
 
-**Teleop from a savestate (pull).** When every autonomous tier misses a hazard repeatedly,
-Billy files a request in `data/demo_requests.jsonl` with a ready-to-run command:
+**Remix (pull).** When one place keeps ending his lives and he can't work it out, Billy asks you to
+show him: one request per game, for the place that's stopping him now.
+
+```bash
+.venv/bin/python remix.py                      # answer what he's asking, then see where he gets stuck next
+.venv/bin/python remix.py --no-scout --only smb   # just the request on file, one game
+```
+
+You're dropped in just before the spot, and the game stays frozen until you press a button. Get past it
+and he keeps your line, plays it back, and goes looking for his next wall. (Phantasy Star II doesn't take
+demos yet.)
+
+**Teleop from a savestate (by hand).** For a spot of your own choosing:
 
 ```bash
 # Capture a start state, then play through the wall:
@@ -229,6 +247,44 @@ ends with a **review stage**: try everything against the live decode, then ENTER
 Keyboard always works too: arrows · Z=A · X=B · Tab=Start · RShift=Select.
 Mapping precedence: defaults → `data/pad_map.json` → `BILLY_PAD_*` env vars.
 `teleop.py pad-debug` shows raw indices if you prefer manual mapping.
+
+## Playing by the guide (Zelda, Phantasy Star II and Metroid)
+
+```bash
+.venv/bin/python run.py --game psii            # from where he left off, without a window
+.venv/bin/python run.py --game psii --watch    # with one right away
+.venv/bin/python run.py --game metroid         # the same way
+.venv/bin/python run.py --game zelda           # the same way: the first quest, and then the second
+.venv/bin/python run.py --game zelda --from-start    # the game from its beginning, with all he has learned
+.venv/bin/python watch.py                      # a window on the game he is playing now, from another terminal
+.venv/bin/python watch.py metroid --best       # his best playthrough so far, from the beginning
+```
+
+Some games are about knowing where to go and what to do there, so Billy plays them by their walkthrough: he turns the
+text into a list of objectives (get to this town, find that tank, beat this boss) and carries them out one after the
+other, checking each against the game itself. He needs your own cartridge and your own copy of a guide, at
+`walkthrough/genesis/psii.md`, `walkthrough/NES/Metroid.rtf` or `walkthrough/NES/zelda`.
+
+- **He runs without a window**, faster than the console. Press **w** in his terminal to look in on him, and close the
+  window whenever you like. He writes down what he presses, and the window plays that on a console of its own, a little
+  behind him: so he never has to slow down, and the picture runs at an even 60 a second. In the window **space** changes
+  the speed, **← →** go from goal to goal, **N** goes to where he is now, **M** turns the sound off and **esc** closes it.
+  **q** in the terminal stops him at his next save.
+- **He saves all the time**: after every objective, every find and every fight in training. Stop him any time; next
+  time he goes on from there.
+- **He thinks before he acts**: every fight, and in Metroid and Zelda every step, is tried on invisible copies of the
+  game first, and he plays the one that went best. For these two the copies run on a fast console without picture and
+  sound; it needs a C compiler (`xcode-select --install`), and without one it all works, only slower.
+- **He gets better every playthrough.** He remembers which fights and places are worth his time, how hard each place
+  hits, and which chests and people had what he was after. Each time round he also tries to get by with less training
+  and without gear he'd have to fight for the money for, leaves out what he may not need, and stays with what turned
+  out quicker (both quests of Zelda, three times in practice: 253, 254 and 151 minutes of play). Ways he has gone he knows by heart. It's all in `data/adventure/<game>/`.
+- When he can't get on after several tries he stops and says with what. (He can't learn these games from a demo yet.)
+
+What he does here is written as **skills** that know nothing about any one game: finding the way, travelling, fighting,
+shopping, training, exploring, running and jumping, hunting for supplies, clearing a room,
+using the right item, finding what is hidden, finding the keys to a building full of locked doors, following a guide. A new game gets them by filling in what
+each one needs. `run.py --skills` lists them; they live in [billy/skills/](billy/skills/).
 
 ## Walkthrough learning
 
@@ -287,7 +343,9 @@ adding the next sub-policy (the 1-3 moving-lift gap) is in [NEXT_STEPS.md](NEXT_
 |------|----------|--------|
 | Super Mario Bros | `smb` | Clears 1-1/1-2; 1-3 crossed via demo + RL section; frontier 1-3/1-4 |
 | SMB2-Japan (Lost Levels) | `smb_lost` | Plays with zero new reflex code (the transfer proof) |
-| The Legend of Zelda | `zelda` | Sword quest solved; east march compounding (tape%→61); wall: #121 combat → Level 1 |
+| The Legend of Zelda | `zelda` | Played by its guide, both quests, from the first sword to Zelda and Zelda again |
+| Phantasy Star II (Genesis) | `psii` | Played by its guide from the first town to the ending |
+| Metroid | `metroid` | Played by its guide from the first steps to the ending |
 | Super Mario World (SNES) | `smw` | Scaffold complete, awaiting ROM — [bring-up checklist](billy/games/smw/STATUS.md) |
 
 ## Tests
@@ -309,6 +367,12 @@ across consoles and titles. New system = a new `systems/<x>/`; new game = a new 
 | `billy/knowledge/tape.py` | engine | `TapeLibrary` — whole-trajectory level/screen replays (search-free re-clears; self-healing) |
 | `billy/knowledge/skills.py` · `distill.py` | engine | `SkillLibrary` + auto-distillation of banked maneuvers into transferable `sequence` skills |
 | `billy/knowledge/guide.py` | engine | Walkthrough ingestion (LLM + heuristic merge) → search bias + LLM context |
+| `billy/knowledge/objectives.py` | engine | A guide's text → the list of objectives he plays by |
+| `billy/skills/` | engine | Reusable skills for games played by a guide: travel, fight, shop, train, explore, ... |
+| `billy/knowledge/directions.py` · `rtf.py` | engine | The same for a guide in whole sentences, and for one saved as rich text |
+| `billy/guided.py` · `watching.py` · `display.py` · `sound.py` | engine | Playing by a guide without a window; a window (and sound) on request, in step with the display |
+| `billy/controls.py` | engine | The buttons of a game, live or on a copy: press, save, imagine |
+| `billy/systems/nes/bare.{py,c}` | system | A NES without picture and sound, for trying things out in a hurry |
 | `billy/knowledge/store.py` | engine | Prose-lesson KB + embedding helpers (LLM strategy/narration) |
 | `billy/search_pool.py` | engine | Parallel micro-search worker pool (`BILLY_PARALLEL_SEARCH=N`) |
 | `billy/stuck_trainer.py` | engine | Auto-stuck trainer: offline search → quick section train → **demo request** |
@@ -323,6 +387,9 @@ across consoles and titles. New system = a new `systems/<x>/`; new game = a new 
 | `billy/games/smb/{perception,reflexes,tuning,game}.py` | game | SMB: RAM→`Scene`, SMB profile, `SmbGame` |
 | `billy/games/smb_lost/game.py` | game | SMB2-Japan — same engine, reuses SMB perception + the shared reflex |
 | `billy/games/zelda/` | game | Zelda: perception, top-down reflex, FAQ routing, dungeon scaffold ([STATUS](billy/games/zelda/STATUS.md)) |
+| `billy/games/metroid/` | game | Metroid: the map from the cartridge, the game's memory, Samus's moves, lifts and bosses |
+| `billy/games/psii/` | game | Phantasy Star II: maps and items from the cartridge, the game's memory, and what the skills need from it |
 | `billy/games/smw/` | game | Super Mario World scaffold — WRAM map, perception, non-linear level identity ([STATUS](billy/games/smw/STATUS.md)) |
 | `walkthrough/<SYSTEM>/<game>` | data | Drop text FAQs here — auto-ingested on first run |
+| `watch.py` | — | Opens a window on the game he is playing without one |
 | `run.py` | — | Entry point (picks the game, loads guide/skills/sections, runs the engine) |
