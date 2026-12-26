@@ -282,15 +282,20 @@ def _search_from_state(session, observe, state_path: str, remedy: StuckRemedy,
     lk = obs.level_key
 
     if remedy.kind == "frame_search":
-        os.environ.setdefault("BILLY_LIFT_FRAME_SEARCH", "1")
+        asked_for = os.environ.get("BILLY_LIFT_FRAME_SEARCH")
+        os.environ["BILLY_LIFT_FRAME_SEARCH"] = asked_for or "1"      # between attempts there is time for it
         os.environ["BILLY_LIFT_SEARCH_DEPTH"] = os.environ.get(
             "BILLY_STUCK_SEARCH_DEPTH", "8")
         os.environ["BILLY_LIFT_SEARCH_BEAM"] = os.environ.get(
             "BILLY_STUCK_SEARCH_BEAM", "48")
         os.environ["BILLY_LIFT_IDLE_MAX"] = os.environ.get(
             "BILLY_STUCK_IDLE_MAX", "240")
-        plan, reach, crossed = hooks.try_frame_search(
-            session, observe, obs, deep=True, min_gain=min_gain)
+        try:
+            plan, reach, crossed = hooks.try_frame_search(
+                session, observe, obs, deep=True, min_gain=min_gain)
+        finally:
+            if asked_for is None:
+                del os.environ["BILLY_LIFT_FRAME_SEARCH"]
         if plan and hooks.learn_cacheable(remedy.level_label, remedy.death_x, reach):
             return plan, start_x, reach, lk
         return None, start_x, reach, lk

@@ -86,3 +86,15 @@ def test_frame_lift_search_runs_on_savestate():
     session.close()
     assert start.level_label == "1-3"
     assert reach >= start.progress or plan is None
+
+
+def test_the_lift_search_takes_no_time_from_play_unless_asked_for(monkeypatch):
+    from billy.games.smb import hazard_hooks
+    tried = []
+    monkeypatch.setattr(hazard_hooks, "frame_lift_search", lambda *a, **k: tried.append(1) or (None, 0, False))
+    look = lambda: hazard_hooks.SmbHazardHooks().try_frame_search(None, None, _obs("1-3", 636), deep=False, min_gain=8)
+    monkeypatch.delenv("BILLY_LIFT_FRAME_SEARCH", raising=False)
+    assert look() == (None, 636, False) and not tried
+    monkeypatch.setenv("BILLY_LIFT_FRAME_SEARCH", "1")
+    look()
+    assert tried

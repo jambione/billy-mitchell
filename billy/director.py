@@ -25,7 +25,7 @@ from .hazard_hooks import HazardHooks
 from .knowledge import KnowledgeBase, RouteGraph, SolutionCache, SkillLibrary, TapeLibrary
 from .knowledge.cache import bucket_of
 from .knowledge.paths import Found, LifePath, PathLesson, PathLessons
-from .knowledge.perfect import ROUNDS, SETTINGS, TRIES, faster_run, stretches
+from .knowledge.perfect import ROUNDS, SETTINGS, SPREAD, TRIES, faster_run, stretches
 from .knowledge.tape import PERFECTED, append_plan
 from .learning import LearningLedger, format_learning_line
 from .stuck_trainer import (
@@ -779,7 +779,7 @@ class Director:
                 found = faster_run(snap, x0, goal_x=target, beat=60 * 60, speed=self.game.top_speed,
                                    presses=moves, chunk=chunk, pull=pull, budget=budget,
                                    restore=session.restore, play=play, clone=session.clone_state,
-                                   at_goal=past, first=True)
+                                   at_goal=past, first=True, spread=SPREAD)
             finally:
                 session.restore(live)
                 self._observe()

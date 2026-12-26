@@ -163,6 +163,10 @@ so fight demos/search bank on combat-walled screens.
   wrong (4-3 kept throwing away the right answer at x=572).
 - **Every search needs a frame limit.** 1-3's lift search had none and could run for hours on one death;
   it now gets `DEEP_SEARCH_FRAMES` per death (`director._Limited`).
+- **A search for any way through has to spread out** (`perfect.SPREAD`). Falls into a pit all look further on than the way
+  round it, and hundreds of nearly identical ones ate up `_work_past`'s frames in 1-3. Practice, which wants the fastest way,
+  doesn't spread. The search made for 1-3's lift never found a crossing and is off (`BILLY_LIFT_FRAME_SEARCH=1`).
+- **Testing how he learns? Leave practice on.** `BILLY_PRACTICE=0` switches `_work_past` off as well.
 - **Progress isn't the only way forward.** An exit pipe swallows Mario with no progress at all (4-2
   x=2990): searches for a way out must also accept `Game.leaving` and a change of `Observation.place`.
 - **Compare positions by `Observation.place`, not `level_key`.** SMB's bonus rooms and exits keep the

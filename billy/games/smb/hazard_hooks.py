@@ -157,7 +157,9 @@ class SmbHazardHooks:
 
     def try_frame_search(self, session, observe, obs: Observation, *, deep: bool,
                          min_gain: int) -> tuple[Plan | None, int, bool]:
-        if not lift_search_zone(obs):
+        # Off unless asked for: it took some 20 seconds of every life at the lift and found nothing there, while the general
+        # search (`Director._work_past`) gets him across.
+        if os.environ.get("BILLY_LIFT_FRAME_SEARCH", "0") != "1" or not lift_search_zone(obs):
             return None, obs.progress, False
         finder = lift_crossing_search if deep else frame_lift_search
         plan, reach, crossed = finder(session, observe, min_gain=min_gain)

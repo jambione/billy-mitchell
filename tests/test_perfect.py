@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from billy import config  # noqa: E402
 from billy.abstractions import Observation, Step, plan_frames  # noqa: E402
 from billy.director import Director  # noqa: E402
-from billy.knowledge.perfect import ROUNDS, stretches  # noqa: E402
+from billy.knowledge.perfect import ROUNDS, SPREAD, faster_run, stretches  # noqa: E402
 from billy.knowledge.tape import TapeLibrary  # noqa: E402
 
 LK, NEXT = (0, 0, 0), (0, 1, 0)
@@ -190,3 +190,30 @@ def test_stretches_split_where_the_level_jumps():
     means something between two jumps."""
     xs = [2429] * 5 + [40 + 2 * i for i in range(100)] + [0] * 5 + [500 + 2 * i for i in range(100)]
     assert [(a, b) for a, b in stretches(xs, min_frames=30)] == [(5, 105), (110, 210)]
+
+
+def test_a_wide_pit_does_not_swallow_the_whole_search():
+    # Every drop into the pit at x=200 gets him further than the way round: up the ladder at x=100, which costs time, and
+    # over the top. Looking only at how far he got, he tries hundreds of drops that are all alike and never the ladder.
+    right, up, wait, back = 1, 2, 0, 4
+    now = [0, 100]
+
+    def play(plan):
+        x, y = now
+        for step in plan:
+            for _ in range(step.frames):
+                falling = x > 200 and y < 180
+                if y > 0:
+                    x += {right: 2, back: -2}.get(step.buttons, 0) if not falling or step.buttons != back else -1
+                    y += (step.buttons == up and 90 <= x <= 110 and y < 180) - falling
+        now[:] = x, y
+        return Observation(frame=0, progress=x, score=0, level_label="1-1", level_key=LK, dead=y <= 0, summary="",
+                           ascii_map="", raw=None, elevation=y)
+
+    def found(**how):
+        return faster_run(json.dumps([0, 100]).encode(), 0, goal_x=600, beat=3600, speed=2.0, presses=[right, up, wait, back],
+                          chunk=8, pull=0.5, budget=80000, restore=lambda s: now.__setitem__(slice(None), json.loads(s)),
+                          play=play, clone=lambda: json.dumps(now).encode(),
+                          at_goal=lambda _, obs: obs.progress > 600 and obs.elevation >= 180, first=True, **how)
+    assert found() is None
+    assert found(spread=SPREAD) is not None

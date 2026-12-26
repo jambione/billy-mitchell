@@ -13,7 +13,8 @@ points in the run (STARTS): practising only the end is a smaller problem, and no
 break. ROUNDS is every pairing; once a full pass finds nothing, the level is as good as Billy can
 make it.
 
-The same search works out a death that the quick search beside it couldn't (`Director._work_past`).
+The same search works out a death that the quick search beside it couldn't (`Director._work_past`). There it has to spread
+out (SPREAD): hundreds of falls into the same pit, all a little different, all look further on than the way round it.
 
 Emulator-free: the caller supplies `restore`/`play`/`clone` and the goal test, and proves the result
 by replaying the whole level before it replaces anything.
@@ -21,6 +22,7 @@ by replaying the whole level before it replaces anything.
 from __future__ import annotations
 
 import heapq
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -34,6 +36,8 @@ SETTINGS: tuple[tuple[int, float], ...] = (
 STARTS = (0.0, 0.5, 0.25, 0.75)      # how far into the run to start practising
 TRIES = 2                            # rounds per practice session, stopping at the first gain
 ROUNDS = tuple((start, *setting) for setting in SETTINGS for start in STARTS)
+SPREAD = 16.0                        # what every earlier visit to the same small area costs, in frames
+_AREA_PX = 16
 _JUMP_PX = 48          # further than anyone runs in one frame: a pipe, a warp, a new area
 
 
@@ -44,6 +48,7 @@ class _Node:
     frames: int
     parent: "_Node | None"
     press: int
+    y: int = 0
 
 
 def stretches(xs: list[int], *, min_frames: int = 60) -> list[tuple[int, int]]:
@@ -57,14 +62,16 @@ def faster_run(start: bytes, x0: int, *, goal_x: int, beat: int, speed: float, p
                chunk: int, pull: float, budget: int, restore: Callable[[bytes], None],
                play: Callable[[Plan], Observation], clone: Callable[[], bytes],
                at_goal: Callable[[int, Observation], bool],
-               first: bool = False) -> tuple[Plan, int] | None:
+               first: bool = False, spread: float = 0.0) -> tuple[Plan, int] | None:
     """Inputs from `start` that reach the goal in fewer than `beat` frames, or None.
 
     `at_goal(x before the press, observation after it)`. Spends at most about `budget` emulated frames
-    and keeps improving on its own finds until then, unless `first` is good enough."""
+    and keeps improving on its own finds until then, unless `first` is good enough. `spread` makes places he has
+    been to often less attractive: better for finding any way at all, worse for finding the fastest."""
     heap: list[tuple[float, int, _Node]] = [(0.0, 0, _Node(start, x0, 0, None, 0))]
     seen: set[tuple] = set()
     best: _Node | None = None
+    visits: Counter = Counter()
     used = made = 0
     while heap and used < budget and not (first and best is not None):
         node = heapq.heappop(heap)[2]
@@ -89,9 +96,12 @@ def faster_run(start: bytes, x0: int, *, goal_x: int, beat: int, speed: float, p
                 continue
             seen.add(key)
             made += 1
+            y = obs.elevation
+            area = (x // _AREA_PX, y // _AREA_PX, (y > node.y) - (y < node.y), key[-1])
+            visits[area] += 1
             lost = frames - (x - x0) / speed
-            heapq.heappush(heap, (lost - pull * (x - x0), made,
-                                  _Node(clone(), x, frames, node, press)))
+            heapq.heappush(heap, (lost - pull * (x - x0) + spread * visits[area], made,
+                                  _Node(clone(), x, frames, node, press, y)))
     if best is None:
         return None
     presses_made: list[int] = []
