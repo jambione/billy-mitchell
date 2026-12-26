@@ -254,6 +254,10 @@ class Game(ABC):
         to here; games without such a moment are timed to the level change."""
         return False
 
+    def already_won(self, obs: Observation) -> bool:
+        """The level is won and the game does the rest by itself: there is nothing left to do but wait."""
+        return self.at_goal(obs)
+
     def leaving(self, obs: Observation) -> bool:
         """An exit has him but the next area hasn't loaded (SMB's pipes). It's a way through a dead end
         that shows no `progress`."""

@@ -1746,6 +1746,14 @@ class Director:
                     continue
                 self._tape_mode = False
 
+            # --- won: the game does the rest, and standing still isn't being stuck ---------
+            if self.game.already_won(obs):
+                obs, last_snap_x = self._commit(_IDLE, safe_history, last_snap_x)
+                frames += plan_frames(_IDLE)
+                seg_best, tape_frontier = max(seg_best, obs.progress), max(tape_frontier, obs.progress)
+                final_score = max(final_score, obs.score)
+                continue
+
             # --- normal play -------------------------------------------------------------
             if obs.level_key[:2] != self._seg_level_key:
                 self._seg_level_key = obs.level_key[:2]

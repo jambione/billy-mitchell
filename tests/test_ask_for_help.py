@@ -7,6 +7,7 @@ most of the places he really was stuck, no state had been kept for a human to st
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import sys
@@ -570,3 +571,35 @@ def test_crossing_to_the_next_screen_counts_in_zelda_even_if_the_score_does_not(
                            min_progress=game.remix_min_progress())
     assert verify(at(125, 3997)).bankable
     assert not verify(at(124, 4010)).bankable, "a few steps on the same screen are still nothing"
+
+
+def test_waiting_for_the_next_level_is_not_a_dead_end(home, monkeypatch):
+    # After the flag, Mario stands at the castle door while the time that is left is counted: the quicker he was, the
+    # longer. In 3-3 and 4-3 Billy took that for a dead end, gave up an attempt he had won, and dropped what got him there.
+    monkeypatch.setattr(_Toy, "already_won", lambda self, obs: obs.level_key == LK and self.world.x == 399, raising=False)
+    world = _World(blocks=400)
+    ceremony = [0]
+    send = world.send_plan
+
+    def send_plan(plan):
+        send(plan)
+        ceremony[0] = ceremony[0] + sum(s.frames for s in plan) if world.x == 399 else 0
+    monkeypatch.setattr(world, "send_plan", send_plan)
+    observe = _Toy.observe
+    monkeypatch.setattr(_Toy, "observe", lambda self, *a: dataclasses.replace(
+        observe(self, *a), **({"level_key": (LK[0], LK[1] + 1, 0), "progress": 0} if ceremony[0] >= 2000 else {})))
+    monkeypatch.setattr(config, "MAX_ATTEMPT_FRAMES", 5000)
+    d = Director(_Toy(world), KnowledgeBase(path=config.LESSONS_FILE), use_llm=False, skills=SkillLibrary())
+    d.repeat_level = True
+    result, = d.run_session(1)
+    assert result.outcome.lower() == "clear"
+
+
+def test_mario_has_won_once_he_is_on_the_flag_or_on_his_way_into_the_castle():
+    ram = bytearray(2048)
+    game = remix._game("smb")
+    won = {}
+    for state in (4, 5, 7, 8):
+        ram[0x000E], ram[0x0086], ram[0x07F8] = state, 100, 3
+        won[state] = game.already_won(game.observe(0, bytes(ram)))
+    assert won == {4: True, 5: True, 7: False, 8: False}

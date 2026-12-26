@@ -25,6 +25,7 @@ COL_BEHIND = 2          # tiles shown behind Mario
 COL_AHEAD = 10          # tiles shown ahead of Mario
 DYING_STATES = (0x06, 0x0B)
 SWIMMING = 0x704
+INTO_THE_CASTLE = 0x05      # after it: he walks there by himself, and waits at the door while the time left is counted
 GOAL_STATES = (0x04,)       # sliding down the flagpole: the level is won
 PIPE_STATES = (0x02, 0x03)  # being pulled into a pipe, sideways or down
 OPER_MODE, VICTORY_MODE = 0x0770, 2   # ...or, in a castle, the axe has been grabbed

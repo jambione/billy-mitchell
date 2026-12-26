@@ -4,7 +4,7 @@ from __future__ import annotations
 from ...abstractions import BootError, Game, Observation, ReflexPolicy, Session
 from ...systems.nes import controller
 from ...systems.nes.system import NesSystem
-from .perception import GOAL_STATES, OPER_MODE, PIPE_STATES, VICTORY_MODE, build_scene
+from .perception import GOAL_STATES, INTO_THE_CASTLE, OPER_MODE, PIPE_STATES, VICTORY_MODE, build_scene
 from .reflexes import SmbReflex
 
 
@@ -135,6 +135,9 @@ class SmbGame(Game):
     def at_goal(self, obs: Observation) -> bool:
         s = obs.raw
         return s.player_state in GOAL_STATES or s.ram[OPER_MODE:OPER_MODE + 1] == bytes([VICTORY_MODE])
+
+    def already_won(self, obs: Observation) -> bool:
+        return obs.raw.player_state == INTO_THE_CASTLE or self.at_goal(obs)
 
     def leaving(self, obs: Observation) -> bool:
         return obs.raw.player_state in PIPE_STATES
