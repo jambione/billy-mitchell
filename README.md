@@ -236,6 +236,9 @@ BILLY_HEADLESS=1 .venv/bin/python teleop.py capture --game smb --until-level 1-2
 
 ### Gamepad calibration
 
+A PlayStation DualSense works right away (cross = jump, square = run, D-pad or left stick, Options = Start).
+For any other pad, or to change that:
+
 ```bash
 .venv/bin/python teleop.py calibrate      # one-time; prompts appear IN the game window
 ```

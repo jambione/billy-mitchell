@@ -175,3 +175,60 @@ def test_takeover_false_when_headless():
     s = RetroSession.__new__(RetroSession)
     s._viewer = None
     assert s.takeover_requested() is False
+
+
+def _viewer(tmp_path, monkeypatch, sticks):
+    from types import SimpleNamespace
+
+    from billy.systems.nes import pad_map
+    from billy.systems.nes.retro_session import _Viewer
+    monkeypatch.setattr(pad_map, "PAD_MAP_FILE", tmp_path / "pad_map.json")
+    v = _Viewer()
+    v._pyglet = SimpleNamespace(input=SimpleNamespace(get_joysticks=lambda: list(sticks)),
+                                app=SimpleNamespace(platform_event_loop=SimpleNamespace(start=lambda: None)))
+    return v
+
+
+def _dualsense(**now):
+    from types import SimpleNamespace
+    pad = dict(device=SimpleNamespace(name="DualSense Wireless Controller"), open=lambda window=None: None,
+               x=0.02, y=0.0, z=0.0, rx=-1.0, ry=-1.0, rz=0.0, hat_x=0.0, hat_y=0.0, buttons=[False] * 14)
+    return SimpleNamespace(**{**pad, **now})
+
+
+def test_a_dualsense_works_without_setting_it_up(tmp_path, monkeypatch):
+    from billy.systems.nes import controller as c
+    # What was on file was made with another pad, before the file said which.
+    save_pad_map({"A": 2, "B": 1, "START": 8, "dirs": {"LEFT": {"src": "hat", "value": [-1, 1]}}}, tmp_path / "pad_map.json")
+    pad = _dualsense()
+    v = _viewer(tmp_path, monkeypatch, [pad])
+    v._open_joystick()
+    assert v._joy_mask() == 0, "nothing pressed"
+
+    def pressing(*buttons, **sticks):
+        for name, value in {**dict(x=0.0, y=0.0, hat_x=0.0, hat_y=0.0), **sticks}.items():
+            setattr(pad, name, value)
+        pad.buttons = [i in buttons for i in range(14)]
+        return v._joy_mask()
+    assert pressing(1) == c.A and pressing(0) == c.B and pressing(9) == c.START and pressing(8) == c.SELECT
+    assert pressing(1, 0, hat_x=1.0) == c.RIGHT | c.B | c.A
+    assert pressing(hat_x=-1.0, hat_y=-1.0) == c.LEFT | c.DOWN
+    assert pressing(x=-1.0) == c.LEFT and pressing(y=1.0) == c.UP and pressing(y=-1.0) == c.DOWN
+
+
+def test_what_you_set_up_for_this_pad_yourself_goes_first(tmp_path, monkeypatch):
+    save_pad_map({"A": 3, "pad": "DualSense Wireless Controller"}, tmp_path / "pad_map.json")
+    v = _viewer(tmp_path, monkeypatch, [_dualsense()])
+    v._open_joystick()
+    assert v._joy_map["A"] == 3
+
+
+def test_a_pad_that_wakes_up_late_is_found_when_you_take_over(tmp_path, monkeypatch):
+    sticks = []
+    v = _viewer(tmp_path, monkeypatch, sticks)
+    v._open_joystick()
+    assert v.joystick is None
+    sticks.append(_dualsense())
+    v.window = object()
+    v.reset_teleop()
+    assert v.joystick is sticks[0] and v._joy_map["A"] == 1

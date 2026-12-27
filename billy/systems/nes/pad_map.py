@@ -25,7 +25,7 @@ PAD_MAP_FILE = config.DATA_DIR / "pad_map.json"
 
 # Button-index roles a wizard can assign (console extras included; harmless if absent).
 ROLE_KEYS = ("A", "B", "START", "SELECT", "FINISH", "SPIN", "X", "L", "R")
-OPTION_KEYS = ("use_hat", "deadzone", "invert_x", "invert_y", "dirs")
+OPTION_KEYS = ("use_hat", "deadzone", "invert_x", "invert_y", "dirs", "pad")
 
 # Per-direction movement specs (the robust path, written by `teleop.py calibrate`):
 #   "dirs": {"LEFT": {"src": "button", "idx": 13},
@@ -46,12 +46,29 @@ DEFAULTS = {
 }
 
 
-def load_pad_map(path: str | Path | None = None) -> dict:
-    m = dict(DEFAULTS)
+def _d_pad_or_stick(axis: str, sign: int) -> list[dict]:
+    return [{"src": f"hat_{axis}", "sign": sign}, {"src": f"axis_{axis}", "sign": sign}]
+
+
+# Pads that need no calibration, by (part of) their name. PlayStation: cross jumps, square runs.
+_PLAYSTATION = {
+    "A": 1, "B": 0, "SELECT": 8, "START": 9, "FINISH": -1, "deadzone": 0.4,
+    "dirs": {"LEFT": _d_pad_or_stick("x", -1), "RIGHT": _d_pad_or_stick("x", 1),
+             "UP": _d_pad_or_stick("y", 1), "DOWN": _d_pad_or_stick("y", -1)},
+}
+KNOWN_PADS = {"DualSense": _PLAYSTATION}
+
+
+def load_pad_map(path: str | Path | None = None, pad: str = "") -> dict:
+    """The mapping for the pad of this name. A saved one made with another pad doesn't count if we know this one."""
+    known = next((m for name, m in KNOWN_PADS.items() if name in pad), None)
+    m = {**DEFAULTS, **(known or {})}
     p = Path(path) if path is not None else PAD_MAP_FILE
     if p.is_file():
         try:
             saved = json.loads(p.read_text())
+            if known is not None and saved.get("pad") != pad:
+                saved = {}
             m.update({k: v for k, v in saved.items()
                       if k in ROLE_KEYS or k in OPTION_KEYS})
         except (json.JSONDecodeError, OSError):

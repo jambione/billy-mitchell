@@ -310,7 +310,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     if getattr(ctrl, "SPIN", 0):
         roles.insert(2, ("SPIN", "SPIN — SMW spin jump (optional)"))
 
-    mapping: dict = {"use_hat": hat_rests_centered, "invert_x": False, "invert_y": False,
+    mapping: dict = {"pad": st["name"], "use_hat": hat_rests_centered, "invert_x": False, "invert_y": False,
                      "deadzone": round(min(0.6, max(0.35, abs(rest_x) + 0.2,
                                                     abs(rest_y) + 0.2)), 2)}
     taken: set[int] = set()

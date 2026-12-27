@@ -31,11 +31,11 @@ _GAME = os.environ.get("BILLY_RETRO_GAME", "SuperMarioBros-Nes-v0")
 _INTTYPE = os.environ.get("BILLY_RETRO_INTTYPE", "").lower()
 
 
-def _load_pad_map() -> dict:
+def _load_pad_map(pad: str = "") -> dict:
     """Gamepad mapping: defaults → saved calibration (data/pad_map.json, written by
     `teleop.py calibrate`) → BILLY_PAD_* env overrides. See systems/nes/pad_map.py."""
     from .pad_map import load_pad_map
-    return load_pad_map()
+    return load_pad_map(pad=pad)
 
 
 class _Viewer:
@@ -82,6 +82,9 @@ class _Viewer:
                 self.joystick = sticks[0]
                 self.joystick.open(window=self.window)
                 self._pyglet.app.platform_event_loop.start()
+                name = str(getattr(self.joystick.device, "name", ""))
+                self._joy_map = _load_pad_map(name)
+                print(f"[viewer] 🎮 controller: {name}")
         except Exception:
             self.joystick = None
 
@@ -124,7 +127,8 @@ class _Viewer:
             # wizard saw change when the user held it (d-pad button / hat axis / stick axis).
             for name, spec in dirs.items():
                 bit = getattr(self._c, str(name).upper(), 0)
-                if bit and isinstance(spec, dict) and self._dir_active(j, spec, dz, btns):
+                specs = spec if isinstance(spec, list) else [spec]      # a list: any of these will do
+                if bit and any(isinstance(s, dict) and self._dir_active(j, s, dz, btns) for s in specs):
                     m |= bit
         else:
             # Legacy heuristics (defaults + pre-directional maps): LEFT ANALOG STICK with
@@ -227,7 +231,8 @@ class _Viewer:
         self._finish = False
         self._abort = False   # a latched ESC must not leak into the next prompt/stage
         self._takeover = False
-        self._abort = False
+        if self.joystick is None and self.window is not None:
+            self._open_joystick()     # it may have been asleep when the window opened
 
     def show(self, frame: np.ndarray, paced: bool = False, sound: Sound | None = None) -> None:
         """Put this in the window. `paced`: when it is time for it, in step with the display, and let it be heard."""
