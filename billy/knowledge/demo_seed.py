@@ -46,7 +46,7 @@ def seed_demos(game_id: str, cache, game: Game, *, session=None) -> int:
                 start_obs = observe()
             if cache.get(start_obs.level_key, start_obs.progress, start_obs.elevation):
                 continue
-            cache.put(start_obs.level_key, start_obs.progress, plan, result.end_progress,
+            cache.put(start_obs.level_key, start_obs.progress, plan, result.reach,
                       y=start_obs.elevation, force=True)
             seeded += 1
     finally:

@@ -21,6 +21,9 @@ from ..abstractions import Plan, Step, plan_frames
 LevelKey = tuple
 
 
+PERFECTED = -1
+
+
 @dataclass
 class TapeEntry:
     level_key: LevelKey
@@ -30,13 +33,20 @@ class TapeEntry:
     hits: int = 0
     fails: int = 0         # consecutive clone-verify failures (drops at FAIL_LIMIT)
     entry_state: bytes | None = None   # savestate the tape was recorded from (anchors replay)
+    practice: int = 0      # practice rounds done; PERFECTED = a full pass found nothing faster
+    dry: int = 0           # rounds in a row that found nothing faster
 
 
 @dataclass
 class TapeLibrary:
-    """Per-level input tapes persisted to JSONL."""
+    """Per-level input tapes persisted to JSONL.
+
+    `game_id` scopes them: SMB and The Lost Levels share level keys like (0, 0, 0), so without it a
+    clear in one game overwrites the other's tape. Other games' rows are kept and written back."""
     path: Path = field(default_factory=lambda: config.TAPES_FILE)
     entries: dict[LevelKey, TapeEntry] = field(default_factory=dict)
+    game_id: str = ""
+    _others: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -70,6 +80,20 @@ class TapeLibrary:
             self._save()
         return self.entries[key]
 
+    def practised(self, level_key: LevelKey, plan: Plan | None, *, rounds: int) -> None:
+        """One practice round: a proven faster run replaces the tape. After a whole pass of `rounds`
+        in a row without one, the level is PERFECTED."""
+        e = self.entries[tuple(level_key)]
+        e.practice += 1
+        if plan is None:
+            e.dry += 1
+            if e.dry >= rounds:
+                e.practice = PERFECTED
+        else:
+            e.dry = 0
+            e.plan = [Step(s.frames, s.buttons) for s in plan]
+        self._save()
+
     FAIL_LIMIT = 2   # verify failures before a tape is dropped (mirrors cache record_fail)
 
     def record_hit(self, level_key: LevelKey) -> None:
@@ -97,7 +121,8 @@ class TapeLibrary:
 
     def _state_path(self, key: LevelKey) -> Path:
         """Sidecar file for a tape's entry savestate (kept out of the JSONL — it's ~13KB)."""
-        safe = "_".join(str(p) for p in key)
+        parts = ([self.game_id] if self.game_id not in ("", "smb") else []) + list(key)
+        safe = "_".join(str(p) for p in parts)
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in safe)
         return self.path.parent / "tape_states" / f"{safe}.state"
 
@@ -110,6 +135,12 @@ class TapeLibrary:
                 continue
             d = json.loads(line)
             key = tuple(d["level_key"])
+            # Rows from before games were separated: numbered worlds were SMB's; named realms
+            # ("overworld", "pixel") only ever belonged to one game, so whoever asks may have them.
+            owner = d.get("game") or ("smb" if all(isinstance(k, int) for k in key) else "")
+            if self.game_id and owner and owner != self.game_id:
+                self._others.append(d)
+                continue
             plan = [Step(f, b) for f, b in d["plan"]]
             entry_state = None
             if d.get("entry_state"):
@@ -119,11 +150,14 @@ class TapeLibrary:
             self.entries[key] = TapeEntry(
                 level_key=key, plan=plan, frontier=d["frontier"],
                 clears_level=d.get("clears_level", False), hits=d.get("hits", 0),
-                fails=d.get("fails", 0), entry_state=entry_state)
+                fails=d.get("fails", 0), entry_state=entry_state,
+                practice=d.get("practice", 0), dry=d.get("dry", 0))
 
     def _save(self) -> None:
         config.ensure_dirs()
         with self.path.open("w") as f:
+            for d in self._others:
+                f.write(json.dumps(d) + "\n")
             for key in sorted(self.entries, key=str):
                 e = self.entries[key]
                 rec = {
@@ -134,6 +168,10 @@ class TapeLibrary:
                     "hits": e.hits,
                     "fails": e.fails,
                 }
+                if e.practice:
+                    rec["practice"], rec["dry"] = e.practice, e.dry
+                if self.game_id:
+                    rec["game"] = self.game_id
                 if e.entry_state is not None:
                     sp = self._state_path(key)
                     sp.parent.mkdir(parents=True, exist_ok=True)

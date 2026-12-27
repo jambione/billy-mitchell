@@ -54,6 +54,9 @@ def plan_frames(plan: Plan) -> int:
 
 
 # --- engine data ------------------------------------------------------------------------
+TRANSITION_BONUS = 100_000   # leaving for the next level or area (e.g. down a pipe) outranks any reach
+
+
 @dataclass
 class Observation:
     """What a Game exposes to the (game-agnostic) engine each frame."""
@@ -69,6 +72,13 @@ class Observation:
     elevation: int = 0     # generic 2nd coordinate: the route key is (level, progress, elevation),
                            # so a high road and a low road at the same `progress` are distinct nodes.
                            # (SMB sets this to mario_y, where a LARGER value is lower on screen.)
+    part: int = 0          # tells apart areas that share a level_key (the two sides of an SMB pipe)
+
+    @property
+    def place(self) -> tuple:
+        """The area `progress` is counted in. Use it, not `level_key`, to compare two positions; what's
+        SAVED (solutions, tapes) stays keyed by `level_key`, and is checked before it's played."""
+        return (*self.level_key, self.part) if self.part else self.level_key
 
 
 @dataclass
@@ -78,6 +88,25 @@ class Decision:
     needs_billy: bool = False
     note: str = ""
     search_candidates: "list[Plan] | None" = None   # variants for danger-zone micro-search
+
+
+LONGEST_FALL = 200          # frames; whoever is up longer isn't falling (a vine, or a view that can't tell)
+
+
+def in_the_air(obs: Observation) -> bool:
+    """Is it still open how this jump or fall ends? Swimming isn't."""
+    return not getattr(obs.raw, "on_ground", True) and not getattr(obs.raw, "swimming", False)
+
+
+def see_it_land(obs: Observation, go_on: "Callable[[Observation], Observation]") -> Observation:
+    """How a fall ends: on something, or in the pit. Whoever is "not dead yet" in mid-air hasn't survived anything.
+    `go_on` plays a few frames more and looks again."""
+    began, place = obs.frame, obs.level_key
+    for _ in range(LONGEST_FALL):                           # should the frames not be counted
+        if obs.dead or not in_the_air(obs) or obs.level_key != place or obs.frame - began >= LONGEST_FALL:
+            break
+        obs = go_on(obs)
+    return obs
 
 
 # --- the three layers -------------------------------------------------------------------
@@ -208,6 +237,32 @@ class Game(ABC):
         fix: a shmup, a moving-enemy gauntlet). Default empty = position-keyed learning only."""
         return []
 
+    top_speed: float = 1.0   # fastest `progress` per frame; practice measures lost time against it
+
+    def practice_moves(self) -> list[int]:
+        """Button masks worth trying when practising (knowledge/perfect.py): a faster run of a
+        cleared level, or a way past a death. Non-empty opts the game in; it needs a `progress` that
+        measures distance towards the finish, and `top_speed`."""
+        return []
+
+    def explore_moves(self) -> list[int]:
+        """Button masks for working out a place Billy can't get past (`Director._work_past`)."""
+        return self.practice_moves()
+
+    def at_goal(self, obs: Observation) -> bool:
+        """The level is won but the next one hasn't loaded (SMB's flagpole slide). Practice times a run
+        to here; games without such a moment are timed to the level change."""
+        return False
+
+    def already_won(self, obs: Observation) -> bool:
+        """The level is won and the game does the rest by itself: there is nothing left to do but wait."""
+        return self.at_goal(obs)
+
+    def leaving(self, obs: Observation) -> bool:
+        """An exit has him but the next area hasn't loaded (SMB's pipes). It's a way through a dead end
+        that shows no `progress`."""
+        return False
+
     @property
     def evolves_tapes(self) -> bool:
         return bool(self.tape_moves())
@@ -215,6 +270,18 @@ class Game(ABC):
     # --- Remix teach contract (Phase 1) -------------------------------------------------------
     # Optional hooks so a new title joins the gauntlet without editing remix.py. Defaults suit
     # progress-keyed platformers (SMB family); Zelda/PSII override for screen/battle wins.
+
+    takes_demos: bool = True   # False: he never asks for help here, because no demo could be checked
+    by_search: bool = True     # False: he can only play it by its guide
+
+    def by_the_guide(self, session: "Session", folder, say):
+        """Somebody to play this game by its guide from start to finish (a `skills.guidebook.Following`), who
+        keeps what he learns in `folder`. None: no guide he can follow yet, so he plays by search and reflex."""
+        return None
+
+    def skilled_players(self) -> tuple[type, ...]:
+        """The classes of this game that have `skills` of Billy's in them, for `run.py --skills`."""
+        return ()
 
     def remix_past_margin(self) -> int:
         """How far past Billy's death spot a crossing must end (anti-trivial-win for platformers)."""
@@ -230,10 +297,20 @@ class Game(ABC):
         return 8
 
     def remix_win(self, obs: "Observation", req: dict, start_obs: "Observation") -> bool:
-        """True when the human crossed the wall (survived and advanced past Billy's death spot)."""
+        """True when the human crossed the wall: standing past Billy's death spot (the demo ends here,
+        so not while still in the air over it), or through an exit, which can be the only way on and
+        starts `progress` again from nothing."""
+        if not getattr(obs.raw, "in_play", True):
+            return False
         death_x = int(req.get("death_x", 0))
-        return (getattr(obs.raw, "in_play", True)
-                and obs.progress >= death_x + self.remix_past_margin())
+        return (self.remix_moved_on(start_obs.level_key, obs.level_key)
+                or (self.remix_on_ground(obs)
+                    and obs.progress >= death_x + self.remix_past_margin()))
+
+    def remix_moved_on(self, start_key: tuple, end_key: tuple) -> bool:
+        """Did a demo leave the area it began in for the next one? That is a crossing, whatever
+        `progress` says."""
+        return self.search_area_advance(start_key, end_key)
 
     def remix_dropin_ok(self, obs: "Observation", req: dict) -> bool:
         """False if the drop-in already coasted to/past the wall before the human takes control."""

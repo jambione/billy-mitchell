@@ -4,7 +4,7 @@ from __future__ import annotations
 from ...abstractions import BootError, Game, Observation, ReflexPolicy, Session
 from ...systems.nes import controller
 from ...systems.nes.system import NesSystem
-from .perception import build_scene
+from .perception import GOAL_STATES, INTO_THE_CASTLE, OPER_MODE, PIPE_STATES, VICTORY_MODE, build_scene
 from .reflexes import SmbReflex
 
 
@@ -14,9 +14,9 @@ class SmbGame(Game):
 
     def __init__(self) -> None:
         self.system = NesSystem(self.RETRO_GAME)
-        # Last in-play (progress, level_label, level_key) — reused on death/transition frames
+        # Last in-play (progress, level_label, level_key, part) — reused on death/transition frames
         # so the engine never sees the 0xFFFF overflow (x=65535 / "256-256" garbage).
-        self._last_good: tuple[int, str, tuple] = (0, "1-1", (0, 0, 0))
+        self._last_good: tuple[int, str, tuple, int] = (0, "1-1", (0, 0, 0), 0)
 
     def observe(self, frame: int, ram: bytes, rgb=None) -> Observation:
         s = build_scene(ram, frame)
@@ -26,10 +26,12 @@ class SmbGame(Game):
             # (world, stage, area) keeps post-pipe solutions in their own cache region (no collision
             # with start-of-level buckets) and lets the engine SEE the pipe warp as a forward
             # transition (area advances), which is how Billy gets past 1-2's mandatory exit pipe.
+            # It doesn't change for bonus rooms and exits, though: only the loaded map tells those apart.
             progress, level_label, level_key = s.mario_x, s.world_stage, (s.world, s.stage, s.area)
-            self._last_good = (progress, level_label, level_key)
+            part = s.map_address
+            self._last_good = (progress, level_label, level_key, part)
         else:
-            progress, level_label, level_key = self._last_good  # don't trust garbage RAM
+            progress, level_label, level_key, part = self._last_good  # don't trust garbage RAM
         return Observation(
             frame=frame,
             progress=progress,
@@ -41,6 +43,7 @@ class SmbGame(Game):
             ascii_map=s.ascii_view(),
             raw=s,
             elevation=s.mario_y,   # 2nd route coordinate (larger = lower on screen)
+            part=part,
         )
 
     def make_reflex(self) -> ReflexPolicy:
@@ -52,7 +55,7 @@ class SmbGame(Game):
 
     def remix_demo_end_ok(self, result, req: dict) -> bool:
         want = req.get("level_label", "")
-        return not want or result.end_label == want
+        return not want or result.end_label == want or result.moved_on
 
     def remix_dropin_is_safe(self, obs, req: dict) -> bool:
         """Not on the pit lip, not sprinting, not past the wall — teachable runway."""
@@ -119,6 +122,25 @@ class SmbGame(Game):
             if self.remix_dropin_is_safe(obs2, req):
                 return True, obs2
         return False, obs2
+
+    top_speed = 2.5   # px per frame at a full run
+
+    def practice_moves(self) -> list[int]:
+        c = controller
+        return [c.RIGHT | c.B, c.RIGHT | c.B | c.A, c.RIGHT | c.A, c.NEUTRAL, c.LEFT | c.B]
+
+    def explore_moves(self) -> list[int]:
+        return self.practice_moves() + [controller.DOWN]   # a pipe can be the way on
+
+    def at_goal(self, obs: Observation) -> bool:
+        s = obs.raw
+        return s.player_state in GOAL_STATES or s.ram[OPER_MODE:OPER_MODE + 1] == bytes([VICTORY_MODE])
+
+    def already_won(self, obs: Observation) -> bool:
+        return obs.raw.player_state == INTO_THE_CASTLE or self.at_goal(obs)
+
+    def leaving(self, obs: Observation) -> bool:
+        return obs.raw.player_state in PIPE_STATES
 
     def remix_director_sections(self):
         from ...rl.section_policy import SectionController, default_smb_sections

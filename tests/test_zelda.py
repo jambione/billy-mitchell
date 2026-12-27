@@ -164,6 +164,17 @@ def test_objective_score_weights_exploration():
     assert s2.objective_score() > base
 
 
+def test_a_scroll_is_one_change_of_screen():
+    # For half a second of every scroll the room number goes back to the old room. Taken at its word,
+    # Billy had "come back to #121", and began the line he'd been shown there all over again, for ever.
+    def seen(mode, room, coming):
+        ram = bytearray(0x800)
+        ram[112], ram[132], ram[18], ram[235], ram[236] = 240, 133, mode, room, coming
+        return build_scene(bytes(ram)).map_location
+    crossing = [(5, 121, 121), (7, 121, 121), (7, 122, 122), (7, 121, 122), (7, 122, 122), (5, 122, 122)]
+    assert [seen(*frame) for frame in crossing] == [121, 121, 122, 122, 122, 122]
+
+
 def test_observe_monotone_progress_survives_knockback():
     """Combat knockback drops link_x; progress must not shrink on the same screen."""
     game = ZeldaGame()

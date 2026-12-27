@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .abstractions import Plan, Step
+from .abstractions import TRANSITION_BONUS, Plan, Step
 from .knowledge.cache import SolutionCache, bucket_of
 
 
@@ -65,10 +65,16 @@ class DemoResult:
     end_label: str
     frames: int
     min_progress: int = 8
+    moved_on: bool = False      # it ends in the next area (a pipe, a cleared level)
 
     @property
     def advanced(self) -> bool:
-        return self.end_progress > self.start_progress + self.min_progress
+        return self.moved_on or self.end_progress > self.start_progress + self.min_progress
+
+    @property
+    def reach(self) -> int:
+        """How far it gets, in the terms banked solutions use: an exit outranks any distance."""
+        return self.start_progress + TRANSITION_BONUS if self.moved_on else self.end_progress
 
     @property
     def bankable(self) -> bool:
@@ -109,6 +115,7 @@ def verify_demo(session, game, start_state: bytes, plan: Plan, *,
         end_label=end.level_label,
         frames=sum(s.frames for s in plan),
         min_progress=min_progress,
+        moved_on=game.remix_moved_on(start.level_key, end.level_key),
     )
 
 

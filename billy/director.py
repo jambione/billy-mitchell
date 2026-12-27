@@ -12,26 +12,61 @@ from __future__ import annotations
 import os
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 from . import config, metrics
-from .abstractions import Game, Observation, Plan, Step, plan_frames
+from .abstractions import TRANSITION_BONUS as _TRANSITION_BONUS
+from .abstractions import LONGEST_FALL, Game, Observation, Plan, Step, in_the_air, plan_frames, see_it_land
 from .agents import billy, coach
 from .agents.rolling_memory import RollingGameMemory
 from .commentary import Commentator
 from .hazard_hooks import HazardHooks
 from .knowledge import KnowledgeBase, RouteGraph, SolutionCache, SkillLibrary, TapeLibrary
 from .knowledge.cache import bucket_of
-from .knowledge.tape import append_plan
+from .knowledge.paths import Found, LifePath, PathLesson, PathLessons
+from .knowledge.perfect import ROUNDS, SETTINGS, SPREAD, TRIES, faster_run, stretches
+from .knowledge.tape import PERFECTED, append_plan
 from .learning import LearningLedger, format_learning_line
 from .stuck_trainer import (
-    StuckTracker, auto_state_path, remediate, write_trail_snapshot,
+    StuckRecord, StuckTracker, auto_state_path, remediate, request_demo, save_way_in,
+    withdraw_requests, write_trail_snapshot,
 )
+
+
+def _cut(plan: Plan, a: int, b: int) -> Plan:
+    """The part of `plan` that plays frames a..b."""
+    out, at = [], 0
+    for s in plan:
+        lo, hi = max(a, at), min(b, at + s.frames)
+        if hi > lo:
+            out.append(Step(hi - lo, s.buttons))
+        at += s.frames
+    return out
+
+
+class _OutOfFrames(Exception):
+    """A search used up its allowance."""
+
+
+class _Limited:
+    """The session, for a search that may play only so many frames in total."""
+
+    def __init__(self, session, frames: int):
+        self._session, self._left = session, frames
+
+    def send_plan(self, plan: Plan) -> None:
+        if self._left <= 0:
+            raise _OutOfFrames
+        self._left -= plan_frames(plan)
+        self._session.send_plan(plan)
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
 
 _IDLE: Plan = [Step(2, 0)]   # neutral input — to consume a pending frame or coast a cutscene
 
-# a level/area advance (e.g. entering a pipe) dominates any reach
-_TRANSITION_BONUS = 100_000
 _MIN_PROGRESS_PX = 8   # a "solution" must actually advance, else it's a stall, not an escape
 
 
@@ -65,6 +100,7 @@ def rollout_candidate(session, observe, reflex, game, plan: Plan,
             break   # verified up to the crossing; the tail is the NEXT area's problem
     reached = obs.progress
     detour = obs.progress < base_x
+    stood = None if in_the_air(obs) else obs     # where he last had his feet on something after the plan
     coasted = 0
     while coasted < settle and not obs.dead and not advanced:
         coast = reflex.advance_plan(obs)
@@ -72,12 +108,25 @@ def rollout_candidate(session, observe, reflex, game, plan: Plan,
         obs = observe()
         advanced = game.search_area_advance(start_level, obs.level_key)
         reached = max(reached, obs.progress)
+        stood = stood if in_the_air(obs) else obs
         coasted += max(1, plan_frames(coast))
         if coasted >= config.SEARCH_HORIZON_FRAMES and (
                 not detour or reached > base_x + min_progress):
             break
     if advanced:
         reached = base_x + _TRANSITION_BONUS
+
+    def go_on(obs: Observation) -> Observation:
+        session.send_plan(reflex.advance_plan(obs))
+        return observe()
+
+    # The budget can end in mid-air, and "not dead yet" isn't survived. If that fall kills him, the plan is good for as far
+    # as he last stood, where live play thinks again (the fatal jump may be the coast's own, a hazard further on), and for
+    # nothing at all if he never came down after it.
+    if not obs.dead and not advanced and see_it_land(obs, go_on).dead:
+        if stood is None:
+            return False, reached, obs.progress, obs.elevation
+        return True, stood.progress, stood.progress, stood.elevation
     return (not obs.dead), reached, obs.progress, obs.elevation
 
 
@@ -93,7 +142,9 @@ class Director:
         self.kb = kb
         gid = str(getattr(game, "cli_name", "") or "smb")
         self.cache = cache if cache is not None else SolutionCache(game_id=gid)
-        self.tapes = tapes if tapes is not None else TapeLibrary()
+        self.tapes = tapes if tapes is not None else TapeLibrary(game_id=gid)
+        self.lessons = PathLessons(game_id=gid)   # death lessons as whole paths (knowledge/paths.py)
+        self._life = LifePath()                   # live inputs since the current leg began
         self.routes = RouteGraph()   # discovered level topology (clears/warps/screens)
         # Reads the route graph to plan toward game completion (prefers discovered warps). The
         # game may supply a progress rank for its own topology (SMB world/stage is the default).
@@ -201,7 +252,7 @@ class Director:
 
     def _micro_search(self, candidates: list[Plan], start_x: int, early_exit: bool = False,
                       settle: int = config.SEARCH_HORIZON_FRAMES,
-                      level_key: tuple = ()) -> tuple[Plan, bool, int]:
+                      place: tuple = ()) -> tuple[Plan, bool, int]:
         """Try each candidate on a cloned state; return (best_plan, made_progress, reach_after).
 
         Runs inside the session's search_mode + a state clone, so none of the candidate frames
@@ -230,7 +281,7 @@ class Director:
                 else:
                     survived, reached, end_x, end_y = self._rollout(plan, settle)
                 score = reached if survived else reached - 100_000  # death ≫ worse than short
-                dead = bool(survived and level_key and self.cache.is_dead(level_key, end_x, end_y))
+                dead = bool(survived and place and self.cache.is_dead(place, end_x, end_y))
                 if survived:
                     # ROUTE-AWARENESS: prefer the lower/grounded road on comparable x (a gentle
                     # gravity bias against gratuitous climbs into dead-ends / over low exits), and
@@ -264,6 +315,10 @@ class Director:
         human Remix demo mid-approach. Without this cut, a weak search plan flies through the
         demo's key airborne and the taught line never fires."""
         obs = self._observe()
+        if self._came_out_elsewhere(obs, safe_history) or obs.progress < last_snap_x - 256:
+            # A new level's first reading is still the old one's x. Left at that, he'd keep no
+            # snapshots until he passed it, and learn nothing from his first death there.
+            last_snap_x = obs.progress
         start_key = obs.level_key
         start_bucket = bucket_of(obs.level_key, obs.progress, obs.elevation)
         start_progress = obs.progress
@@ -275,6 +330,8 @@ class Director:
                 self.session.send_plan([Step(chunk, step.buttons)])
                 remaining -= chunk
                 executed.append(Step(chunk, step.buttons))
+                if self._life is not None:
+                    self._life.extend(executed[-1])   # including the chunk that kills him
                 obs = self._observe()
                 if obs.dead:
                     return obs, last_snap_x
@@ -287,6 +344,9 @@ class Director:
                     if record_tape and executed:
                         append_plan(self._tape_record, executed)
                     return obs, last_snap_x
+                if self._came_out_elsewhere(obs, safe_history):
+                    last_snap_x = obs.progress
+                self._note_footing(obs, chunk)
                 if (interruptible and getattr(obs.raw, "on_ground", True)
                         and bucket_of(obs.level_key, obs.progress, obs.elevation) != start_bucket):
                     hit = (self.cache.get(obs.level_key, obs.progress, obs.elevation)
@@ -301,6 +361,8 @@ class Director:
                 if (obs.progress >= last_snap_x + config.CACHE_BUCKET_PX
                         and getattr(obs.raw, "on_ground", True)):
                     snap = self.session.clone_state()
+                    if self._life is not None:
+                        self._life.mark(snap)
                     safe_history.append((obs.progress, obs.elevation, obs.level_key, snap))
                     band = self.hooks.approach_snapshot_band(obs)
                     if band and band[0] <= obs.progress <= band[1]:
@@ -336,6 +398,7 @@ class Director:
 
     def _cached_at(self, obs: Observation, *, on_ground: bool, in_special: bool):
         """Cache lookup; stale entries count as a miss (reflex owns the spot)."""
+        self._proven = None
         if not (on_ground or in_special):
             return None
         cached = self.cache.get(obs.level_key, obs.progress, obs.elevation)
@@ -355,8 +418,36 @@ class Director:
                 # shadow a human demo to 550 keyed a few tiles ahead/behind.
                 better = self._reachback(obs, floor=cached.reach_after if cached else 0)
                 if better is not None:
-                    cached = better
+                    cached = self._proven = better
         return cached
+
+    _proven = None   # entry reachback just clone-verified from the current live state
+
+    def _replay_ok(self, obs: Observation, cached) -> bool:
+        """May this cached line be replayed from here? A line keyed at this exact spot replays
+        as-is (verifying those is what injects timing drift — see run_attempt). A BORROWED line,
+        banked at another height on this tile, is only a guess until a clone proves it survives and
+        advances. One that fails leaves the spot a known hazard, so the caller searches and banks a
+        line that is right for this height."""
+        if config.VERIFY_REPLAY:
+            return self._verify(cached.plan, max(plan_frames(cached.plan) + 24,
+                                                 config.SEARCH_HORIZON_FRAMES))
+        if (cached is self._proven
+                or cached is self.cache.get(obs.level_key, obs.progress, obs.elevation)):
+            return True
+        survived, reach = self._evaluate(cached.plan, settle=config.SEARCH_HORIZON_FRAMES)
+        return survived and reach > obs.progress + self._MIN_PROGRESS_PX
+
+    def _replay_failed(self, entry, lk, x: int, y: int, *, reason: str = "replay_fail") -> None:
+        """Charge a failed replay to the line that ran. A line keyed here is stale: drop it. A
+        borrowed line may still be right from its own spot (it can be a human demo), so keep it and
+        stop borrowing here this attempt — never delete the local line, which didn't run."""
+        if self.cache.get(lk, x, y) is entry:
+            self._drop_solution(lk, x, y=y, reason=reason)
+            return
+        self._reachback_miss.add(bucket_of(lk, x, y))
+        print(f'  🎯 borrowed line (banked reach {entry.reach_after}) failed from x={x} '
+              f'({reason}) — not borrowing here again this attempt')
 
     def _reachback(self, obs: Observation, floor: int = 0):
         """Clone-verify a HIGH-reach entry banked near here (behind, same tile, or slightly ahead).
@@ -428,6 +519,7 @@ class Director:
         special_death = self.hooks.is_special_death(level_label, death_x)
         learn_horizon = (self.hooks.learn_horizon_frames(level_label, death_x)
                          or config.LEARN_HORIZON_FRAMES)
+        limited = _Limited(self.session, config.DEEP_SEARCH_FRAMES)   # one allowance for this death
 
         starts: list = []
         short_runway: list = []
@@ -472,6 +564,7 @@ class Director:
                                                 summary=snap_obs.summary,
                                                 level_label=snap_obs.level_label)
                             self._learned_buckets.add(bkey)
+                            self._found = Found(snap, plan, reach)
                             return x
                 pit_plan, pit_reach = self.hooks.try_pit_search(
                     self.session, self._observe, snap_obs, death_x=death_x,
@@ -482,10 +575,9 @@ class Director:
                                         summary=snap_obs.summary,
                                         level_label=snap_obs.level_label)
                     self._learned_buckets.add(bkey)
+                    self._found = Found(snap, pit_plan, pit_reach)
                     return x
-                frame_plan, frame_reach, _ = self.hooks.try_frame_search(
-                    self.session, self._observe, snap_obs, deep=True,
-                    min_gain=self._MIN_PROGRESS_PX)
+                frame_plan, frame_reach, _ = self._lift_search(limited, snap_obs, deep=True)
                 if frame_plan is not None and self.hooks.learn_cacheable(
                         level_label, death_x, frame_reach):
                     self._bank_solution(lk, x, frame_plan, frame_reach, y=y,
@@ -493,6 +585,7 @@ class Director:
                                         summary=snap_obs.summary,
                                         level_label=snap_obs.level_label)
                     self._learned_buckets.add(bkey)
+                    self._found = Found(snap, frame_plan, frame_reach)
                     return x
 
             # Focused spread first; if nothing survives past the death, fall back to the dense grid
@@ -506,6 +599,8 @@ class Director:
             with self.session.search_mode():
                 for candidates in cand_sets:
                     for plan in candidates:
+                        if self.lessons.failed(snap, plan):
+                            continue   # survives this death, but only to reach one he can't solve
                         self.session.restore(snap)
                         self._observe()
                         lived, reached, *_ = self._rollout(plan, settle=learn_horizon)
@@ -523,8 +618,175 @@ class Director:
                                     summary=snap_here.summary,
                                     level_label=snap_here.level_label)
                 self._learned_buckets.add(bkey)
+                self._found = Found(snap, best_plan, best_reach)
                 return x
         return None
+
+    def _lift_search(self, limited: _Limited, obs: Observation, *,
+                     deep: bool) -> tuple[Plan | None, int, bool]:
+        """The game's frame-by-frame search, cut short when `limited` runs out of frames."""
+        snap = self.session.clone_state()
+        try:
+            return self.hooks.try_frame_search(limited, self._observe, obs, deep=deep,
+                                               min_gain=self._MIN_PROGRESS_PX)
+        except _OutOfFrames:
+            self.session.restore(snap)
+            self._observe()
+            return None, obs.progress, False
+
+    # --- path lessons (knowledge/paths.py) ------------------------------------------------
+    _life: LifePath | None = None
+    _found: Found | None = None                 # what learn-from-death just found
+    _leg_lesson: PathLesson | None = None       # the lesson this leg is replaying / has replayed
+
+    def _begin_leg(self, obs: Observation) -> None:
+        """A new stretch of play starts from the live state: record from here, and if Billy has a
+        lesson from this EXACT state, replay its path (the start matching to the byte is what makes
+        that exact replay, not a guess). A level tape in charge keeps the controller unless it is
+        unfinished and the lesson gets further."""
+        state = self.session.clone_state()
+        self._life.begin(state)
+        self._leg_lesson = None
+        lesson = self.lessons.get(state)
+        tape = self.tapes.get(obs.level_key) if self._tape_mode else None
+        if tape is not None and (tape.clears_level or lesson is None
+                                 or lesson.reach <= tape.frontier):
+            return
+        if lesson is not None:
+            self._leg_lesson = lesson
+            self._tape_replay = [Step(s.frames, s.buttons) for s in lesson.plan]
+            self._tape_mode = True
+            print(f'  🧠 using what I learned: replaying my path through {obs.level_label} '
+                  f'(reach {lesson.reach})')
+
+    def _keep_lesson(self, obs: Observation, safe_history) -> bool:
+        """After a death (or a dead end): save the whole path that gets past it, so the next life
+        replays it. Tries what learn-from-death just found, then works the spot out from further
+        back. Once every runway has failed at the same spot, the lesson this leg replayed only leads
+        to a place he can't get past: undo it, so the next life falls back to the one before it."""
+        found, self._found = self._found, None
+        if found is not None and self._save_path(found, obs):
+            return True
+        for _ in range(TRIES if self.game.explore_moves() else 1):
+            found = self._work_past(safe_history, obs.progress, obs)
+            if found is not None and self._save_path(found, obs):
+                return True
+            self.lessons.count_try(self._life.start, obs.progress)
+        given_up = (not self.game.explore_moves()
+                    or self.lessons.tries(self._life.start, obs.progress)
+                    >= 2 * len(self._RUNWAYS))
+        if (self._leg_lesson is not None and given_up
+                and self.lessons.drop(self._life.start) is not None):
+            print(f'  🧠 that lesson (reach {self._leg_lesson.reach}) leads to a dead end — '
+                  f'dropping it to try another way')
+        return False
+
+    def _work_out_dead_end(self, spot: Observation, safe_history) -> bool:
+        """He's alive, but nothing gets him further. The proper search comes first: here the quick one
+        has often failed already. But it looks beside the spot, from every step of the way there, and
+        that has found answers the proper one missed."""
+        if self._keep_lesson(spot, safe_history):
+            return True
+        if self._learn_from_death(safe_history, spot.progress, spot.level_label,
+                                  level_key=spot.level_key) is None:
+            return False
+        found, self._found = self._found, None
+        return found is not None and self._save_path(found, spot)
+
+    def _save_path(self, found: Found, obs: Observation) -> bool:
+        """Join the inputs up to the snapshot, the move, and the landing; keep the path only if
+        playing ALL of it from the start of this leg really gets past the spot alive."""
+        path = self._life.to(found.snap)
+        if path is None:
+            return False
+        append_plan(path, found.move)
+        append_plan(path, self._landing(found, death_x=obs.progress))
+        if self.lessons.known(self._life.start, path):
+            return False   # he already played exactly this and died anyway
+        with self.session.search_mode():
+            self.session.restore(self._life.start)
+            self.session.send_plan(path)
+            end = self._observe()
+        if end.dead or not (end.progress > obs.progress or end.place != obs.place
+                            or self.game.leaving(end)):
+            return False
+        self.lessons.add(self._life.start, obs.level_key, path, reach=max(found.reach, end.progress),
+                         at=found.snap, move=found.move)
+        print(f'  🧠 saved the whole path past {obs.progress} ({plan_frames(path)} frames)')
+        return True
+
+    def _landing(self, found: Found, death_x: int) -> Plan:
+        """The coast that followed the move in the search, up to firm ground past the death (or until
+        an exit has him). The rollout proved "move, THEN coast"; saving the move alone leaves live play
+        to improvise the landing, and it dies there."""
+        coast: list[Step] = []
+        with self.session.search_mode():
+            self.session.restore(found.snap)
+            key = self._observe().level_key
+            self.session.send_plan(found.move)
+            obs = self._observe()
+            while (plan_frames(coast) < config.LEARN_HORIZON_FRAMES + in_the_air(obs) * LONGEST_FALL and not obs.dead
+                   and obs.level_key == key and not self.game.leaving(obs)
+                   and not (obs.progress > death_x and getattr(obs.raw, "on_ground", True))):
+                step = self.reflex.advance_plan(obs)
+                self.session.send_plan(step)
+                append_plan(coast, step)
+                obs = self._observe()
+        return coast if not obs.dead else []
+
+    _RUNWAYS = (96, 240, 480, 760)   # how far before the spot to start working it out
+
+    def _work_past(self, safe_history, spot_x: int, spot: Observation) -> Found | None:
+        """The quick search beside a death had no answer. Work it out the way practice does
+        (knowledge/perfect.py): a proper search from a snapshot further back, for a way to stand on
+        firm ground past the spot. `_keep_lesson` counts each failure, so the next life tries a
+        different runway or press length instead of dying the same way again."""
+        moves, budget = self.game.explore_moves(), config.PRACTICE_FRAMES // TRIES
+        if not moves or budget <= 0 or self._life is None or self._life.start is None:
+            return None
+        tries = self.lessons.tries(self._life.start, spot_x)
+        runway = self._RUNWAYS[tries % len(self._RUNWAYS)]
+        chunk, pull = SETTINGS[tries // len(self._RUNWAYS) % len(SETTINGS)]
+        here = [(x, snap) for x, _y, lk, snap in safe_history
+                if lk == spot.level_key and x < spot_x and self._life.to(snap) is not None]
+        if not here:
+            return None
+        x0, snap = min(here, key=lambda h: abs(spot_x - runway - h[0]))
+        target = spot_x + 48
+        session = self.session
+
+        def play(plan: Plan) -> Observation:
+            session.send_plan(plan)
+            return self._observe()
+
+        def past(_before: int, obs: Observation) -> bool:
+            if obs.place != spot.place or self.game.leaving(obs):
+                return True                    # a pipe, a door, the next level
+            if obs.progress <= target or not getattr(obs.raw, "on_ground", True):
+                return False
+            state = session.clone_state()      # standing there is no use if the next steps kill him
+            coasted = 0
+            while coasted < config.SEARCH_HORIZON_FRAMES and not obs.dead:
+                step = self.reflex.advance_plan(obs)
+                obs = play(step)
+                coasted += max(1, plan_frames(step))
+            session.restore(state)
+            return not obs.dead
+
+        live = session.clone_state()
+        with session.thinking(["WORKING OUT", "how to get past this spot"]):
+            try:
+                found = faster_run(snap, x0, goal_x=target, beat=60 * 60, speed=self.game.top_speed,
+                                   presses=moves, chunk=chunk, pull=pull, budget=budget,
+                                   restore=session.restore, play=play, clone=session.clone_state,
+                                   at_goal=past, first=True, spread=SPREAD)
+            finally:
+                session.restore(live)
+                self._observe()
+        if found is None or self.lessons.failed(snap, found[0]):
+            return None
+        print(f'  🧠 worked out how to get past {spot_x} from {x0}')
+        return Found(snap, found[0], target)
 
     def _candidates_from(self, snap) -> list[Plan]:
         """Candidate escapes generated from a snapshot's observation (restores it to read state)."""
@@ -593,6 +855,8 @@ class Director:
                 self.routes.record(start.level_key, cur.level_key, "screen",
                                    at=seg_hi, dst_label=cur.level_label)
                 start, start_state = cur, session.clone_state()
+                self._life.begin(start_state)
+                self._leg_lesson = None
                 rec = TeleopRecorder()
                 seg_hi = cur.progress
                 continue
@@ -612,6 +876,8 @@ class Director:
                   f'nothing banked, Billy learns from it as usual')
             return cur, frames
 
+        for s in plan:
+            self._life.extend(s)
         crossed = cur.level_key != start.level_key
         self._bank_takeover_segment(start, plan, crossed=crossed,
                                     end_progress=seg_hi if crossed else cur.progress,
@@ -647,8 +913,10 @@ class Director:
 
         Returns the current observation — which DIFFERS from the argument when an anchored
         tape restored its entry savestate, so callers must use the return value."""
-        self._tape_key = obs.level_key
+        self._tape_key, self._tape_label = obs.level_key, obs.level_label
         self._tape_record = []
+        self._tape_valid = True
+        self._tape_proven = False
         self._tape_mode = False
         self._tape_replay = None
         entry = self.tapes.get(obs.level_key)
@@ -665,7 +933,7 @@ class Director:
             if self._verify_tape(entry.plan, obs.level_key, entry.frontier,
                                  expect_clear=entry.clears_level):
                 self._tape_replay = [Step(s.frames, s.buttons) for s in entry.plan]
-                self._tape_mode = True
+                self._tape_mode = self._tape_proven = True
                 self.tapes.record_hit(obs.level_key)
             elif entry.entry_state is None:
                 # A tape that keeps failing verify no longer matches reality — drop it after
@@ -676,7 +944,10 @@ class Director:
                 self.tapes.record_fail(obs.level_key)
         # Remember the entry state so a self-recorded clear of this level anchors future replays.
         self._tape_entry_state = self.session.clone_state()
+        self._begin_leg(obs)
         return obs
+
+    _tape_valid = True   # False once this level's run jumped to a demo state: not input, not tapeable
 
     def _log_objective(self, obs: Observation) -> None:
         """Print the strategist's current objective when entering a level (once per entry).
@@ -745,7 +1016,8 @@ class Director:
         Mid-level human demos cannot be position-cache replayed when moving hazards have
         drifted phase — the plan only reproduces from the exact taught state (same carrier
         as entry-anchored tapes). When Billy is on-ground and a banked demo still reaches
-        PAST him, restore that state and commit the verified plan.
+        PAST him, restore that state and commit the verified plan. When no demo is used the live
+        game is put back exactly where it was: verify_demo plays each demo out on THIS session.
 
         Prefer the demo that reaches FURTHEST (not merely the nearest start-x): a short
         235→315 line must not shadow a longer 40→355 teach that clears the next pit."""
@@ -759,8 +1031,9 @@ class Director:
         from .teleop import verify_demo
         import json as _json
 
-        # (end_progress, -start_x, plan, state, demo_x) — max reach wins; earlier start ties break
+        # (reach, -start_x, plan, state, demo_x) — max reach wins; earlier start ties break
         best: tuple[int, int, list, bytes, int] | None = None
+        live: bytes | None = None   # taken before the first demo check, which moves the session
         for demo_path in demo_dir.glob(f"{slug}_x*.demo.json"):
             stem = demo_path.name.replace(".demo.json", "")
             try:
@@ -781,26 +1054,37 @@ class Director:
                 continue
             if not plan:
                 continue
+            if live is None:
+                live = self.session.clone_state()
             result = verify_demo(self.session, self.game, start_state, plan,
                                  min_progress=self._MIN_PROGRESS_PX)
             if not result.bankable:
                 self._taught_demo_used.add(demo_x)
                 continue
             # Only useful if it gets meaningfully past where we already are.
-            if result.end_progress < obs.progress + self._MIN_PROGRESS_PX:
+            if result.reach < obs.progress + self._MIN_PROGRESS_PX:
                 continue
-            if obs.progress > result.end_progress - 16:
+            if obs.progress > result.reach - 16:
                 continue
-            cand = (result.end_progress, -demo_x, plan, start_state, demo_x)
+            cand = (result.reach, -demo_x, plan, start_state, demo_x)
             if best is None or cand[:2] > best[:2]:
                 best = cand
         if best is None:
+            if live is not None:
+                self.session.restore(live)
+                self._observe()
             return None
-        end_progress, _, plan, start_state, demo_x = best
+        reach, _, plan, start_state, demo_x = best
         self.session.restore(start_state)
         self._taught_demo_used.add(demo_x)
+        self._tape_valid = False
+        self._life.begin(start_state)
+        self._leg_lesson = self.lessons.get(start_state)
+        if self._leg_lesson is not None:
+            plan, reach = self._leg_lesson.plan, self._leg_lesson.reach
+            print('  🧠 your line plus what I learned after it:')
         print(f'  🎬 taught-demo: {obs.level_label}@x{demo_x} — warping to your line '
-              f'and replaying (reach {end_progress})')
+              f'and replaying ({"→ pipe/area" if reach >= _TRANSITION_BONUS else f"reach {reach}"})')
         return plan
 
     def _tape_finish_level(self, frontier: int, *, cleared: bool,
@@ -810,12 +1094,140 @@ class Director:
         `anchor` (only at a true world/stage clear) stores the entry savestate with the tape so
         its replay reproduces a moving hazard (the lift) deterministically. Screen/area-change
         tapes pass anchor=False — restoring their entry mid-level would snap the player."""
-        if not self._tape_record:
+        if not self._tape_record or not self._tape_valid:
+            return
+        best = self.tapes.get(self._tape_key)
+        if (cleared and self._tape_proven and best is not None and best.clears_level
+                and best.entry_state is not None
+                and plan_frames(self._tape_record) >= plan_frames(best.plan)):
+            self._tape_record = []   # the saved run still works and is at least as fast: keep it
             return
         entry_state = getattr(self, "_tape_entry_state", None) if (cleared and anchor) else None
         self.tapes.put(self._tape_key, self._tape_record, frontier,
                        clears_level=cleared, entry_state=entry_state)
         self._tape_record = []
+
+    # --- perfecting a cleared level (knowledge/perfect.py) --------------------------------
+    _tape_label = ""
+    _tape_proven = False   # this level's saved tape passed its check when the level began
+
+    def _practice(self, level_key: tuple, label: str) -> bool:
+        """One practice session, after a clear: up to TRIES rounds, stopping at the first gain."""
+        return any(self._practice_round(level_key, label) for _ in range(TRIES))
+
+    def _practice_round(self, level_key: tuple, label: str) -> bool:
+        """Look off-screen for a faster run of a level Billy has cleared; True if one was kept.
+
+        Each playthrough starts from the best run so far and tries to beat it. A new run replaces the old one only after the WHOLE level, played from its saved
+        start, clears without a death. The live game is put back untouched."""
+        moves, budget = self.game.practice_moves(), config.PRACTICE_FRAMES // TRIES
+        entry = self.tapes.get(level_key)
+        if (not moves or budget <= 0 or entry is None or not entry.clears_level
+                or entry.entry_state is None or entry.practice == PERFECTED):
+            return False
+        session, live = self.session, self.session.clone_state()
+        with session.thinking([f"PRACTISING {label}", "looking for a faster run"]):
+            try:
+                run = self._profile_run(entry, level_key)
+                if run is None:
+                    return False
+                # xs[i] = progress after frame i+1; the goal is frame `goal`, the next level `total`
+                xs, goal, total = run
+                parts = stretches(xs)
+                if not parts:
+                    return False
+                rounds = [(a, b, *r) for r in ROUNDS for a, b in parts]
+                a, b, start, chunk, pull = rounds[entry.practice % len(rounds)]
+                last = b == len(xs)
+                a += int((b - a) * start)
+                if not last:        # it ends in a pipe or a door: he also needs the press that enters it
+                    moves = list(dict.fromkeys(
+                        list(moves) + [s.buttons for s in _cut(entry.plan, b - 60, b)]))
+
+                def at_goal(before: int, obs: Observation) -> bool:
+                    if last:
+                        return self._level_won(level_key, obs)
+                    return abs(obs.progress - before) > 48 and abs(obs.progress - xs[b]) <= 48
+
+                def play(plan: Plan) -> Observation:
+                    session.send_plan(plan)
+                    return self._observe()
+
+                session.restore(entry.entry_state)
+                play(_cut(entry.plan, 0, a + 1))
+                found = faster_run(session.clone_state(), xs[a], goal_x=xs[b - 1], beat=b - a,
+                                   speed=self.game.top_speed, presses=moves, chunk=chunk, pull=pull,
+                                   budget=budget, restore=session.restore, play=play,
+                                   clone=session.clone_state, at_goal=at_goal)
+                proof = None
+                if found is not None:
+                    whole: list[Step] = []
+                    append_plan(whole, _cut(entry.plan, 0, a + 1))
+                    append_plan(whole, found[0])
+                    if not last:
+                        append_plan(whole, _cut(entry.plan, b + 1, goal))
+                    proof = self._clears_from(entry.entry_state, whole, level_key)
+                    # The whole clear must not get slower: a flag reached sooner can land on a time
+                    # that sets off SMB's fireworks and cost seconds.
+                    if proof is not None and (plan_frames(proof[0]), proof[1]) >= (total, goal):
+                        proof = None
+                self.tapes.practised(level_key, proof[0] if proof else None,
+                                     rounds=len(rounds))
+            finally:
+                session.restore(live)
+                self._observe()
+        if proof is not None:
+            now = plan_frames(proof[0])
+            gain = (f'{total / 60.1:.1f}s → {now / 60.1:.1f}s' if now < total else
+                    f'{total / 60.1:.1f}s, reaching the end {goal - proof[1]} frames sooner')
+            print(f'  🏋️ practised {label}: {gain}, no deaths')
+        elif entry.practice == PERFECTED:
+            print(f'  🏆 {label}: {total / 60.1:.1f}s is the fastest I can find')
+        return proof is not None
+
+    def _level_won(self, level_key: tuple, obs: Observation) -> bool:
+        return self.game.at_goal(obs) or self.game.level_cleared(level_key, obs.level_key)
+
+    def _profile_run(self, entry, level_key: tuple) -> tuple[list[int], int, int] | None:
+        """Play a tape frame by frame: progress after each frame up to the goal, the frame the goal
+        was reached, and the frame the next level loaded. None if it doesn't get there."""
+        xs: list[int] = []
+        goal = at = 0
+        self.session.restore(entry.entry_state)
+        for step in entry.plan + [Step(1800, 0)]:
+            for _ in range(step.frames):
+                self.session.send_plan([Step(1, step.buttons)])
+                obs = self._observe()
+                if obs.dead:
+                    return None
+                at += 1
+                if not goal and self._level_won(level_key, obs):
+                    goal = at
+                if self.game.level_cleared(level_key, obs.level_key):
+                    return (xs, goal, at) if xs else None
+                if not goal:
+                    xs.append(obs.progress)
+        return None
+
+    def _clears_from(self, start: bytes, plan: Plan, level_key: tuple) -> tuple[Plan, int] | None:
+        """The proof: play `plan` from the saved start, then hands off until the next level loads.
+        Returns the full input stream that did it and the frame the goal was reached, or None if
+        Billy died or never got there."""
+        self.session.restore(start)
+        proven: list[Step] = []
+        won = 0
+        for step in list(plan) + [Step(1800, 0)]:
+            for _ in range(step.frames):
+                self.session.send_plan([Step(1, step.buttons)])
+                append_plan(proven, [Step(1, step.buttons)])
+                obs = self._observe()
+                if obs.dead:
+                    return None
+                if not won and self._level_won(level_key, obs):
+                    won = plan_frames(proven)
+                if self.game.level_cleared(level_key, obs.level_key):
+                    return proven, won
+        return None
 
     # --- boot ---------------------------------------------------------------------------
     def boot(self) -> Observation:
@@ -850,6 +1262,7 @@ class Director:
         """Save slot 0 (the respawn/attempt start) here and persist the cross-session copy."""
         self.session.save_state(0)
         obs = self._observe()
+        self._begin_leg(obs)   # lives restart here from now on, so lessons must too
         print(f"  [director] checkpoint at {obs.level_label} ({obs.progress})")
         self._persist_checkpoint(obs)
         return obs
@@ -991,10 +1404,10 @@ class Director:
 
             if (cached is not None or danger or in_special) and obs.progress >= 16:
                 if not self.hooks.stall_break_exempt(obs):
-                    bkey = bucket_of(lk, obs.progress, ey)
+                    bkey = bucket_of(obs.place, obs.progress, ey)
                     bucket_visits[bkey] = bucket_visits.get(bkey, 0) + 1
                     if bucket_visits[bkey] > config.MAX_BUCKET_VISITS:
-                        self.cache.mark_dead(lk, obs.progress, ey)
+                        self.cache.mark_dead(obs.place, obs.progress, ey)
                         self.session.send_plan(decision.plan or _IDLE)
                         obs = self._observe()
                         frames += 2
@@ -1006,7 +1419,7 @@ class Director:
             if cached is not None and on_ground:
                 stale = (sec_match is not None
                          and cached.reach_after < sec_match[0].goal_x)
-                if not stale:
+                if not stale and self._replay_ok(obs, cached):
                     plan = cached.plan
             if plan is None and (cached is not None or danger or in_special
                                  or sec_match is not None):
@@ -1017,12 +1430,12 @@ class Director:
                     plan, _ = seg
                 else:
                     best_plan, progressed, _reach = self._micro_search(
-                        self._candidates(obs), obs.progress, level_key=lk)
+                        self._candidates(obs), obs.progress, place=obs.place)
                     expand = getattr(self.reflex, "expanded_candidates", None)
                     if not progressed and expand is not None and config.EXPANDED_FALLBACK:
                         best_plan, progressed, _reach = self._micro_search(
                             expand(obs), obs.progress, early_exit=True,
-                            settle=config.SEARCH_HORIZON_FRAMES * 3, level_key=lk)
+                            settle=config.SEARCH_HORIZON_FRAMES * 3, place=obs.place)
                     plan = best_plan
             if plan is None:
                 plan = decision.plan
@@ -1159,6 +1572,7 @@ class Director:
         self._learned_buckets.clear()
         self._reachback_miss.clear()
         self._taught_demo_used.clear()
+        self._stood, self._vain, self._aimless = {}, 0, 0
         obs = self._tape_begin_level(obs)
         tape_frontier = obs.progress
         self._log_objective(obs)
@@ -1169,8 +1583,7 @@ class Director:
                 death_at = obs.progress
                 if self.hooks.pit_death(obs.level_label, death_at):
                     self._last_pit_death_x = death_at
-                frontier = self.cache.solved_frontier(obs.level_key)
-                self.stuck.note_death(self._game_id(), obs.level_label, death_at, frontier)
+                self._note_end(obs, safe_history)
                 self._capture_death_approach(safe_history, obs.level_label, death_at,
                                              self._approach_trail, level_key=obs.level_key)
                 # The key to advancing the frontier: search from a recent safe spot (with runway)
@@ -1184,6 +1597,8 @@ class Director:
                     self.ledger.learn(obs.level_key, learned_x, death_at, "death_search")
                     print(f'  [attempt {n}] 🧠 learned to pass {obs.level_label}@{learned_x} '
                           f'(died at {death_at}) — banked for next pass')
+                if self._keep_lesson(obs, safe_history):
+                    self.stuck.note_solved(self._game_id(), obs.level_label, death_at)
                 self._reflect(trajectory, "death", obs.level_label)
                 trajectory = []
                 if respawns <= 0:
@@ -1208,10 +1623,12 @@ class Director:
                 # at the pre-death value starves safe_history of any snapshot before the death spot
                 # on this life — learn-from-death would then have no same-level runway to search.
                 last_snap_x = obs.progress
+                self._came_out_elsewhere(obs, safe_history)
                 safe_history.append((obs.progress, obs.elevation, obs.level_key,
                                      self.session.clone_state()))
                 self._learned_buckets.clear()
                 self._taught_demo_used.clear()
+                self._stood, self._vain, self._aimless = {}, 0, 0
                 self._last_pit_death_x = 0
                 obs = self._tape_begin_level(obs)
                 tape_frontier = obs.progress
@@ -1237,6 +1654,10 @@ class Director:
                     record = " ⏱ FASTEST YET!"
                 print(f'  [attempt {n}] 🏁 CLEARED in {clear_frames/60:.1f}s (score {obs.score})'
                       f'{record} — Billy: "{self.commentator.event_line("clear")}"')
+                self._practice(self._tape_key, self._tape_label)
+                for label, _ in self._stood.values():
+                    self.stuck.passed(self._game_id(), label)
+                self._stood, self._vain, self._aimless = {}, 0, 0
                 self._reflect(trajectory, "clear", obs.level_label)
                 trajectory = []
                 if self.repeat_level:
@@ -1257,6 +1678,8 @@ class Director:
                     self._observe()
                     break
                 self.session.send_plan(_IDLE)   # coast through the level-end cutscene
+                for s in _IDLE:
+                    self._life.extend(s)
                 frames += 2
                 obs = self._observe()
                 continue
@@ -1323,6 +1746,14 @@ class Director:
                     continue
                 self._tape_mode = False
 
+            # --- won: the game does the rest, and standing still isn't being stuck ---------
+            if self.game.already_won(obs):
+                obs, last_snap_x = self._commit(_IDLE, safe_history, last_snap_x)
+                frames += plan_frames(_IDLE)
+                seg_best, tape_frontier = max(seg_best, obs.progress), max(tape_frontier, obs.progress)
+                final_score = max(final_score, obs.score)
+                continue
+
             # --- normal play -------------------------------------------------------------
             if obs.level_key[:2] != self._seg_level_key:
                 self._seg_level_key = obs.level_key[:2]
@@ -1359,27 +1790,40 @@ class Director:
             # x≈0 is a transition artifact (the pipe-entry animation reads x=0 for many frames while
             # uncontrollable), NOT a real spot — don't let it trip the stall-breaker. Level starts at
             # x≈40, so a tiny-x guard is safe and stops the false "stuck at @0" after taking an exit.
+            dead_end = False
             if (cached is not None or danger or in_special or at_pipe) and obs.progress >= 16:
                 # Stall breaker: keep arriving at the same spot without getting past it -> give up.
                 # Special zones + pipe mouths are exempt — timing stalls x without being stuck.
                 if not self.hooks.stall_break_exempt(obs):
-                    bkey = bucket_of(lk, obs.progress, ey)
+                    bkey = bucket_of(obs.place, obs.progress, ey)
                     bucket_visits[bkey] = bucket_visits.get(bkey, 0) + 1
                     if bucket_visits[bkey] > config.MAX_BUCKET_VISITS:
                         # Route-awareness: remember this node is a DEAD-END so future searches avoid
                         # re-entering it (deprioritised in _micro_search) instead of re-discovering it.
-                        self.cache.mark_dead(lk, obs.progress, ey)
+                        self.cache.mark_dead(obs.place, obs.progress, ey)
                         # Phase 2a — propagate the dead mark BACK along the approach (the high road that
                         # led here) and DROP those cached steps, so next pass replays nothing on this
                         # branch and the re-search routes the other way (the low road stays open: distinct
                         # y band). This is what turns "give up at the dead-end" into "take the other path".
                         for px, py, plk, _ in list(safe_history)[-config.DEADEND_BACKTRACK:]:
-                            self.cache.mark_dead(plk, px, py)
+                            self.cache.mark_dead(obs.place if plk == lk else plk, px, py)
                             self._drop_solution(plk, px, y=py, reason="dead_end")
                         print(f'  [attempt {n}] {obs.progress} 🧱 dead-end at {obs.level_label}@{obs.progress} '
                               f'— marked the approach, will reroute next pass')
-                        outcome = "stuck"
-                        break
+                        dead_end = True
+            if not dead_end and (self._vain >= config.MAX_VAIN_SEARCHES
+                                 or self._aimless >= config.MAX_VAIN_FRAMES):
+                print(f'  [attempt {n}] {obs.progress} 🧱 nothing he tries gets him any further in '
+                      f'{obs.level_label} — giving up on this attempt')
+                dead_end = True
+            if dead_end:
+                # What stopped him is the furthest he stood, wherever he is now.
+                spot = replace(obs, progress=max(obs.progress, self._stood_at(obs)))
+                self._note_end(spot, safe_history, lives=respawns + 1)   # it costs the ones he had left
+                if self._work_out_dead_end(spot, safe_history):
+                    self.stuck.note_solved(self._game_id(), spot.level_label, spot.progress)
+                outcome = "stuck"
+                break
 
             # Cached solution here -> REPLAY IT VERBATIM (deterministic, no search). We deliberately
             # do NOT verify-then-research by default: the emulator is deterministic, so replaying the
@@ -1393,11 +1837,9 @@ class Director:
             # Remix BC demos (mid-level teaches) win over position-cache: moving hazards only
             # reproduce from the taught entry savestate, so we warp then replay.
             taught_plan = self._try_taught_demo(obs) if on_ground else None
-            do_replay = (cached is not None and on_ground
-                         and (not config.VERIFY_REPLAY
-                              or self._verify(cached.plan,
-                                              max(plan_frames(cached.plan) + 24,
-                                                  config.SEARCH_HORIZON_FRAMES))))
+            # Borrowed lines (keyed at another spot) are the exception: _replay_ok proves those.
+            do_replay = (taught_plan is None and cached is not None and on_ground
+                         and self._replay_ok(obs, cached))
             # A registered section band (e.g. smb_lost 1-1@1040) outranks replaying a cache that
             # never clears the section goal — otherwise the RL sub-policy never fires.
             if taught_plan is None and sec_match is not None and cached is not None:
@@ -1410,7 +1852,7 @@ class Director:
                     horizon = max(plan_frames(cached.plan) + 24,
                                   config.SEARCH_HORIZON_FRAMES)
                     if not self._verify(cached.plan, horizon):
-                        self._drop_solution(lk, obs.progress, y=ey, reason="section_stale")
+                        self._replay_failed(cached, lk, obs.progress, ey, reason="section_stale")
                         do_replay = False
                         cached = self._cached_at(obs, on_ground=on_ground,
                                                  in_special=in_special)
@@ -1422,11 +1864,12 @@ class Director:
                 self.ledger.replay()
                 action_note = f"taught-demo {self._label(plan)}"
                 obs = self._observe()     # after warp to demo entry state
+                last_snap_x = obs.progress   # re-arm snapshots: he may have jumped back
                 lk, ey = obs.level_key, obs.elevation
             elif do_replay:
                 plan = cached.plan
                 replay_calls += 1
-                self.cache.record_hit(lk, obs.progress, ey)
+                self.cache.credit(cached)
                 self.ledger.replay()
                 action_note = f"replay {self._label(plan)}"
             elif cached is not None or danger or sec_match is not None:
@@ -1455,12 +1898,12 @@ class Director:
                     # MISS or STALE cache: search (invisibly, on a clone of the LIVE state, so moving
                     # enemies are where they actually are now) for a surviving, FORWARD-PROGRESSING
                     # sequence and REMEMBER it. A non-progress escape is a stall — never cached.
+                    self._vain += 1
                     progressed = False
                     reach = obs.progress
                     plan: Plan = [Step(2, 0)]
-                    zone_plan, zone_reach, zone_cross = self.hooks.try_frame_search(
-                        self.session, self._observe, obs, deep=False,
-                        min_gain=self._MIN_PROGRESS_PX)
+                    zone_plan, zone_reach, zone_cross = self._lift_search(
+                        _Limited(self.session, config.DEEP_SEARCH_FRAMES), obs, deep=False)
                     pit_plan, pit_reach = self.hooks.try_pit_search(
                         self.session, self._observe, obs,
                         death_x=self._last_pit_death_x,
@@ -1483,7 +1926,7 @@ class Director:
                               f'{tag} solved ({reach_str}) — remembered')
                     if not progressed:
                         best_plan, progressed, reach = self._micro_search(
-                            self._candidates(obs), obs.progress, level_key=lk)
+                            self._candidates(obs), obs.progress, place=obs.place)
                         plan = best_plan
                         search_calls += 1
                     # Hard wall: the focused spread couldn't progress -> optionally try a DENSE
@@ -1494,7 +1937,7 @@ class Director:
                         if expand is not None and config.EXPANDED_FALLBACK:
                             best_plan, progressed, reach = self._micro_search(
                                 expand(obs), obs.progress, early_exit=True,
-                                settle=config.LEARN_HORIZON_FRAMES, level_key=lk)
+                                settle=config.LEARN_HORIZON_FRAMES, place=obs.place)
                             plan = best_plan
                             search_calls += 1
                     if progressed and special_plan is None:
@@ -1573,7 +2016,7 @@ class Director:
                                             interruptible=(not do_replay))
             if obs.dead:
                 if "replay" in action_note:
-                    self._drop_solution(lk, replay_x, y=replay_y, reason="replay_fail")
+                    self._replay_failed(cached, lk, replay_x, replay_y)
                 elif any(t in action_note for t in
                          ("search✓", "research✓", "section✓", "lift-frame✓",
                           "pit-frame✓", "learn_pit", "BILLY✓")):
@@ -1606,6 +2049,7 @@ class Director:
         # dead-end "stuck" endings are not banked: their trails end badly / were just rerouted.)
         if outcome == "timeout" and not obs.dead:
             self._tape_finish_level(tape_frontier, cleared=False)
+            self._note_passed(obs)
 
         hi = ""
         if final_score > self.best_score:
@@ -1655,57 +2099,134 @@ class Director:
                   f"{level_label} death@{death_x}")
             return
         approach_x, snap = best
-        out = auto_state_path(level_label, death_x, approach_x)
+        out = auto_state_path(level_label, death_x, approach_x, self._game_id())
         if os.path.isfile(out):
             self.stuck.note_capture(self._game_id(), level_label, death_x, out)
             return
         if write_trail_snapshot(snap, out, level_label=level_label, approach_x=approach_x):
             self.stuck.note_capture(self._game_id(), level_label, death_x, out)
 
-    def _maybe_auto_train(self, after_attempt: int) -> None:
-        """Between attempts: extended offline search when deaths cluster at a hazard."""
-        if not config.AUTO_TRAIN:
-            return
-        pending: list[tuple] = []
-        game_id = self._game_id()
-        for rec in self.stuck.records.values():
-            if rec.game != game_id:
-                continue
-            stuck = self.stuck.stuck_at(
-                game_id, rec.level_label, rec.last_death_x,
-                threshold=self.game.stuck_death_threshold())
-            if stuck is not None:
-                remedy = self.hooks.stuck_remedy(rec.level_label, rec.last_death_x)
-                if remedy is not None:
-                    pending.append((remedy, stuck))
-        if not pending:
-            return
-        pending.sort(key=lambda t: t[1].deaths, reverse=True)
-        remedy, record = pending[0]
-        print(f"\n  [auto-train] after attempt {after_attempt}: "
-              f"{remedy.level_label} stuck ({record.deaths} deaths @≈{record.last_death_x})")
+    # --- where he's stuck, and asking for help (stuck_trainer.py) ---------------------------
+    _stood: dict = {}   # this life: area -> (label, furthest he STOOD in it), in the order he got there
+    _vain = 0           # searches that found nothing since he last got any further
+    _aimless = 0        # frames played since then
+    _RUN_UP = 128       # room a human needs before a spot to show him how it's done
+
+    _place: tuple = ()  # where the trail of snapshots was laid
+
+    def _came_out_elsewhere(self, obs: Observation, safe_history) -> bool:
+        """Has a pipe taken him to another part of the level? `progress` starts over there under the same
+        level_key, so the trail from the other side would pass for the ground around him: drop it."""
+        moved = obs.place != self._place and obs.level_key == self._place[:len(obs.level_key)]
+        self._place = obs.place
+        if moved:
+            safe_history.clear()
+        return moved
+
+    def _stood_at(self, obs: Observation) -> int:
+        """The furthest he has stood in this area, this life."""
+        return self._stood.get(obs.place, ("", -1))[1]
+
+    def _note_footing(self, obs: Observation, frames: int) -> None:
+        self._aimless += frames
+        if getattr(obs.raw, "on_ground", True) and obs.progress > self._stood_at(obs):
+            self._stood = {**self._stood, obs.place: (obs.level_label, obs.progress)}
+            self._vain = self._aimless = 0
+
+    def _note_passed(self, obs: Observation) -> int:
+        """Take whatever he got past in this life off the stuck list. Returns how far he stood in the
+        area he's in now."""
+        for key, (label, _) in self._stood.items():
+            if key == obs.place:
+                break           # areas he saw after this one, he came back from
+            self.stuck.passed(self._game_id(), label, key)
+        stood = self._stood_at(obs)
+        self.stuck.passed(self._game_id(), obs.level_label, obs.place, upto=stood)
+        return stood
+
+    def _note_end(self, obs: Observation, safe_history, *, lives: int = 1) -> None:
+        """A life ended here. Count it, and keep a savestate from just before, so that if this place
+        goes on stopping him a human can be dropped in to show him."""
+        game, label, x = self._game_id(), obs.level_label, obs.progress
+        stood = self._note_passed(obs)
+        self.stuck.note_death(game, label, x, stood, area=obs.place, lives=lives)
+        state = self._way_in(safe_history, obs)
+        if state is not None:
+            self.stuck.note_way_in(game, label, x, save_way_in(state, game, label, x))
+
+    def _way_in(self, safe_history, end: Observation) -> bytes | None:
+        """The last place he stood with room for a run-up (or with as much of it as there is), brought to
+        a standstill, where nothing gets you in the first seconds; failing that, where this stretch of
+        play began."""
+        spot = {"level_label": end.level_label, "death_x": end.progress}
+        live = self.session.clone_state()
+        here = [(x, snap) for x, _y, key, snap in safe_history
+                if key == end.level_key and x < end.progress]
+        room = end.progress - self._RUN_UP
+        order = ([h for h in reversed(here) if h[0] <= room]
+                 + sorted((h for h in here if h[0] > room), key=lambda h: h[0]))
+        usable = None
+        with self.session.search_mode():
+            try:
+                for _x, snap in order[:6]:
+                    self.session.restore(snap)
+                    if self.game.remix_stabilize_dropin(self.session, self._observe, spot)[0]:
+                        state = self.session.clone_state()
+                        if self._calm_here():
+                            return state
+                        usable = usable or state
+                return usable or self._life.start
+            finally:
+                self.session.restore(live)
+                self._observe()
+
+    def _calm_here(self, seconds: int = 2) -> bool:
+        """Standing here without touching anything, does he live?"""
+        for _ in range(seconds * 6):
+            self.session.send_plan([Step(10, 0)])
+            if self._observe().dead:
+                return False
+        return True
+
+    def work_on_wall(self, after_attempt: int) -> StuckRecord | None:
+        """Between attempts: work on the place that's stopping him now and, if he still can't do it,
+        ask a human to show him. Returns the wall he asked about."""
+        if not (config.AUTO_TRAIN and self.game.takes_demos):
+            return None
+        game = self._game_id()
+        wall = self.stuck.wall(game, threshold=self.game.stuck_death_threshold())
+        if wall is None:
+            withdraw_requests(game)
+            return None
+        remedy = self.hooks.stuck_remedy(wall.level_label, wall.last_death_x)
+        if remedy is not None and self._train_at(wall, remedy, after_attempt):
+            return None
+        request_demo(game, wall)
+        return wall
+
+    def _train_at(self, wall: StuckRecord, remedy, after_attempt: int) -> bool:
+        """Extended offline search at his wall. True if it found a way past."""
+        print(f"\n  [auto-train] after attempt {after_attempt}: {wall.level_label} stuck "
+              f"({wall.deaths} lives lost @≈{wall.last_death_x})")
 
         def _bank(lk, x, plan, reach, *, y=0, source="auto_stuck"):
             self._bank_solution(lk, x, plan, reach, y=y, force=True, source=source)
             self.ledger.train(lk, x, reach, source)
 
-        result = remediate(
-            self.session, self._observe, self.cache, self.hooks,
-            remedy, record, bank_fn=_bank)
-        if result.success:
-            self.stuck.mark_remediated(game_id, remedy.level_label, remedy.death_x)
-            if result.trained and self.sections is not None:
-                from .rl.section_policy import SectionController, sections_for_game
-                self.sections = SectionController(sections_for_game(self._game_id()),
-                                                   game_id=self._game_id())
-                print("  [auto-train] reloaded section sub-policies")
-        else:
-            print("  [auto-train] no verified crossing yet — will retry after more deaths")
-            # Every autonomous tier missed here — the FINAL remedy is a human demo. Pull-based:
-            # the request fires only at a wall that search + self-training could not crack.
-            from .stuck_trainer import collect_auto_states, request_demo
-            request_demo(getattr(self.game, "cli_name", "smb"), remedy, record,
-                         collect_auto_states(remedy.level_label, record))
+        try:
+            result = remediate(
+                _Limited(self.session, config.DEEP_SEARCH_FRAMES), self._observe, self.cache,
+                self.hooks, remedy, wall, bank_fn=_bank)
+        except _OutOfFrames:
+            return False
+        if not result.success:
+            return False
+        self.stuck.mark_remediated(wall.game, wall.level_label, wall.last_death_x)
+        if result.trained and self.sections is not None:
+            from .rl.section_policy import SectionController, sections_for_game
+            self.sections = SectionController(sections_for_game(wall.game), game_id=wall.game)
+            print("  [auto-train] reloaded section sub-policies")
+        return True
 
     def _reflect(self, trajectory, outcome: str, level_label: str) -> None:
         if not self.use_llm:
@@ -1732,8 +2253,7 @@ class Director:
         try:
             for n in range(1, attempts + 1):
                 results.append(self.run_attempt(n))
-                if n < attempts:
-                    self._maybe_auto_train(n)
+                self.work_on_wall(n)
         finally:
             if self.pool is not None:
                 self.pool.close()

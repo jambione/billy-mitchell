@@ -1,4 +1,5 @@
-"""The Legend of Zelda (NES) — Game adapter binding perception + top-down reflexes."""
+"""The Legend of Zelda (NES): how the rest of Billy gets at it. He plays it by its guide (`adventure.py`); what is here is
+the older way, by search and reflex (`run.py --by-search`), which is also what demos are for."""
 from __future__ import annotations
 
 import re
@@ -8,6 +9,7 @@ from stable_retro.data import Integrations
 from ...abstractions import BootError, Game, Observation, ReflexPolicy, Session
 from ...systems.nes import controller
 from ...systems.nes.system import NesSystem
+from .memory import RAM_SIZE
 from .perception import build_scene
 from .reflex import ZeldaReflex
 
@@ -25,12 +27,25 @@ class ZeldaGame(Game):
     ROOM_CLEAR_BONUS = 256
 
     def __init__(self) -> None:
-        self.system = NesSystem(self.RETRO_GAME, retro_inttype=Integrations.EXPERIMENTAL)
+        self.system = NesSystem(self.RETRO_GAME, retro_inttype=Integrations.EXPERIMENTAL, ram_size=RAM_SIZE,
+                                every_button=True)            # START opens the menu
         self._last_good: tuple[int, str, tuple] = (0, "overworld #119", ("overworld", 119))
         self._monotone_level_key: tuple | None = None
         self._monotone_frontier: int = 0
         self._screen_enemy_hi: int = 0    # most enemies seen at once on this screen
         self._kills_credit: int = 0       # monotonic kills-observed credit for this screen
+
+    def by_the_guide(self, session: Session, folder, say):
+        from ...skills.rehearsing import Copies
+        from .adventure import Adventure
+        from .dungeons import open_copy
+        return Adventure(session, folder, say, Copies(open_copy, racing=True))
+
+    def skilled_players(self) -> tuple[type, ...]:
+        from .adventure import Adventure
+        from .dungeons import Delver
+        from .land import Land
+        return Land, Delver, Adventure
 
     def _combat_credit(self, s, level_key: tuple) -> int:
         """Monotonic per-screen combat progress (kills + room-clear), tracked adapter-side
@@ -179,6 +194,13 @@ class ZeldaGame(Game):
 
     def remix_dropin_ok(self, obs: Observation, req: dict) -> bool:
         return int(getattr(obs.raw, "map_location", 0)) < self._remix_target_screen(req, obs)
+
+    def remix_moved_on(self, start_key: tuple, end_key: tuple) -> bool:
+        return start_key != end_key
+
+    def remix_dropin_is_safe(self, obs: Observation, req: dict) -> bool:
+        """`progress` is a score here, not a place, so nowhere is "too close to the spot"."""
+        return self.remix_on_ground(obs) and self.remix_dropin_level_ok(obs, req)
 
     def remix_anchor_ok(self, source: str) -> bool:
         return True          # screen-keyed: the drop-in IS the screen entry

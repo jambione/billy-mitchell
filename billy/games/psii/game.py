@@ -21,6 +21,7 @@ class PsiiGame(Game):
     RETRO_GAME = "PhantasyStarII-Genesis-v0"
 
     TILE_CREDIT = 16     # progress units per newly-seen 16px tile (this visit)
+    takes_demos = False  # that credit lives in this object, not in the game: replaying a demo earns none
 
     def __init__(self) -> None:
         self.system = GenesisSystem(self.RETRO_GAME)
@@ -56,6 +57,18 @@ class PsiiGame(Game):
 
     def make_reflex(self) -> ReflexPolicy:
         return PsiiReflex()
+
+    def by_the_guide(self, session: Session, folder, say):
+        from ...skills.rehearsing import Copies
+        from .adventure import Adventure
+        from .fighter import open_copy
+        return Adventure(session, folder, say, Copies(open_copy))
+
+    def skilled_players(self) -> tuple[type, ...]:
+        from .adventure import Adventure
+        from .fighter import Fighter
+        from .world import World
+        return World, Fighter, Adventure
 
     # NOTE deliberately no tape_moves() override: non-empty opts into the whole-trajectory
     # EVOLVE loop (right for reactive shmups), which would REPLACE the cache/search/reflex

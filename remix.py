@@ -8,14 +8,14 @@ the payoff — Billy REPLAYS your exact line back in the window so you watch him
 kept dying at. Next time he gets further before hitting the NEXT wall. The goals never get
 artificially harder — the only thing that moves is Billy, forward through each game, to the end.
 
-How a run goes:
-  1. SCOUT (headless, quick): Billy plays each game himself from his furthest checkpoint. Where
-     search + self-training still can't pass, he files a demo request — his real next wall.
-  2. TEACH (you, in the window): each wall becomes a challenge. You're dropped in right before it
-     with one goal: get past the spot Billy keeps dying at. Clear it and he owns the line.
+How a run goes, one game at a time, starting with the games where he has already asked for help:
+  1. SCOUT (headless): in the others, Billy plays from his furthest checkpoint until he's stuck. He
+     asks for help only at the place that's stopping him now, once his own search has failed there.
+  2. TEACH (you, in the window): you're dropped in right before that place with one goal: get past it.
+     The game stands still until you press something. Clear it and he owns the line.
   3. SCOREBOARD: how far Billy can now get in each game — his march to the ending.
 
-    .venv/bin/python remix.py               # scout, then teach every open wall
+    .venv/bin/python remix.py               # teach every wall he's at, scouting where needed
     .venv/bin/python remix.py --only zelda  # just one game
     .venv/bin/python remix.py --no-scout    # skip scouting; teach the walls already on file
     .venv/bin/python remix.py --list        # show Billy's frontier + open walls
@@ -30,11 +30,13 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from billy import config
+from billy.stuck_trainer import StuckTracker, read_requests, wall_request, write_requests
 
 REQUESTS_FILE = config.DATA_DIR / "demo_requests.jsonl"
 CLEARED_FILE = config.DATA_DIR / "remix_cleared.jsonl"
@@ -42,6 +44,7 @@ CLEARED_FILE = config.DATA_DIR / "remix_cleared.jsonl"
 PAST_MARGIN = 24
 ZELDA_MIN_PROGRESS = 48
 MAX_WALLS_PER_GAME = 6           # per-session cap on the teach→re-scout→next-wall march
+SCOUT_SECONDS = 90               # scouting starts no new attempt after this long in one game
 
 # The campaign roster: games with a completion arc worth marching. Skipped gracefully if the
 # ROM/integration isn't present.
@@ -67,138 +70,7 @@ def _furthest(game: str) -> tuple[str, int]:
 
 
 def _read_requests() -> list[dict]:
-    if not REQUESTS_FILE.is_file():
-        return []
-    out = []
-    for line in REQUESTS_FILE.read_text().splitlines():
-        if line.strip():
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    return out
-
-
-def _iter_jsonl_records(path: Path) -> list[dict]:
-    """Parse JSONL, tolerating accidental concatenation on one line (}{ between objects)."""
-    if not path.is_file():
-        return []
-    out: list[dict] = []
-    for line in path.read_text().splitlines():
-        chunk = line.strip()
-        if not chunk:
-            continue
-        while chunk:
-            try:
-                r, idx = json.JSONDecoder().raw_decode(chunk)
-            except json.JSONDecodeError:
-                break
-            if isinstance(r, dict):
-                out.append(r)
-            chunk = chunk[idx:].lstrip()
-    return out
-
-
-def _read_cleared_keys() -> set[tuple[str, str, int]]:
-    """Walls already taught via remix — don't re-queue them."""
-    keys: set[tuple[str, str, int]] = set()
-    for r in _iter_jsonl_records(CLEARED_FILE):
-        keys.add((r.get("game", ""), r.get("level_label", ""),
-                  int(r.get("death_bucket", 0))))
-    return keys
-
-
-def _read_cleared_levels() -> set[tuple[str, str]]:
-    """Levels fully taught — one success clears the whole screen/level, not one death bucket."""
-    return {(r.get("game", ""), r.get("level_label", ""))
-            for r in _iter_jsonl_records(CLEARED_FILE)}
-
-
-def _has_banked_solution(game: str, level_label: str) -> bool:
-    """True if the solution cache already has a entry for this level (teach worked)."""
-    from billy.config import SOLUTIONS_FILE
-    if not SOLUTIONS_FILE.is_file():
-        return False
-    if game == "zelda":
-        m = re.search(r"#(\d+)", level_label)
-        if not m:
-            return False
-        level_key = json.dumps(["overworld", int(m.group(1))])
-    elif game == "smb" and re.fullmatch(r"\d+-\d+", level_label):
-        w, s = level_label.split("-")
-        level_key = json.dumps([0, int(w), int(s)])   # SMB level_key prefix in cache
-    else:
-        return False
-    for line in SOLUTIONS_FILE.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if json.dumps(row.get("level", [])) == level_key and row.get("plan"):
-            return True
-    return False
-
-
-def _record_game(rec: dict) -> str | None:
-    """Campaign game key for a stuck.json row — explicit game field wins over label heuristics."""
-    if rec.get("game"):
-        return rec["game"]
-    return _game_for_level(rec.get("level_label", ""))
-
-
-def _still_stuck_on_level(game: str, level_label: str) -> bool:
-    """True if Billy is STILL dying here — re-queue even if remix_cleared says we taught it."""
-    stuck_path = config.DATA_DIR / "stuck.json"
-    if not stuck_path.is_file():
-        return False
-    try:
-        rows = json.loads(stuck_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return False
-    best = 0
-    for rec in rows:
-        if _record_game(rec) != game:
-            continue
-        if rec.get("level_label") != level_label or rec.get("remediated"):
-            continue
-        best = max(best, int(rec.get("deaths", 0)))
-    return best >= _stuck_threshold(game)
-
-
-def _dedupe_walls_by_level(walls: list[dict]) -> list[dict]:
-    """One teach session per (game, level) — not one per x-bucket on the same Zelda screen."""
-    best: dict[tuple[str, str], dict] = {}
-    for w in walls:
-        key = (w.get("game", ""), w.get("level_label", ""))
-        if key not in best or int(w.get("deaths", 0)) > int(best[key].get("deaths", 0)):
-            best[key] = w
-    return list(best.values())
-
-
-def _level_rank(label: str) -> tuple[int, int]:
-    m = re.fullmatch(r"(\d+)-(\d+)", label)
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-
-
-def _at_or_beyond_frontier(game: str, level_label: str) -> bool:
-    """Skip walls on levels Billy has already marched past."""
-    furthest_label, _ = _furthest(game)
-    if furthest_label == "start" or not re.fullmatch(r"\d+-\d+", level_label):
-        return True
-    return _level_rank(level_label) >= _level_rank(furthest_label)
-
-
-def _game_for_level(level_label: str) -> str | None:
-    """Map a stuck-record level label to a campaign game key."""
-    if level_label.startswith(("overworld", "dungeon")):
-        return "zelda"
-    if level_label.startswith("psii"):
-        return "psii"
-    if re.fullmatch(r"\d+-\d+", level_label):
-        return "smb"          # smb_lost shares the format; it has no stuck history yet
-    return None
+    return read_requests(REQUESTS_FILE)
 
 
 def _auto_states_for_level(level_label: str) -> list[str]:
@@ -250,109 +122,41 @@ def _state_for_wall(game: str, level_label: str, record: dict) -> str | None:
 
 
 def _discover_walls(games: list[str]) -> list[dict]:
-    """When demo_requests.jsonl is empty, surface Billy's real stuck spots from stuck.json.
-
-    The stuck trainer only files requests for a few hard-coded SMB hazards (1-3 lift, 2-2 pit).
-    Zelda's stuck_remedy is None. Most walls never reach demo_requests — remix discovers them
-    here so the desktop shortcut still has something to teach."""
-    stuck_path = config.DATA_DIR / "stuck.json"
-    if not stuck_path.is_file():
-        return []
-    try:
-        rows = json.loads(stuck_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return []
-
-    cleared_levels = _read_cleared_levels()
-    existing = {(r["game"], r["level_label"]) for r in _read_requests()}
-    game_set = set(games)
-    candidates: list[dict] = []
-
-    for rec in rows:
-        level_label = rec.get("level_label", "")
-        game = _record_game(rec)
-        if game is None or game not in game_set:
+    """Where Billy is stuck now, from the log of where his lives end: at most one place per game."""
+    tracker = StuckTracker()
+    walls = []
+    for game in games:
+        wall = tracker.wall(game, threshold=_stuck_threshold(game))
+        if wall is None:
             continue
-        if rec.get("remediated") or int(rec.get("deaths", 0)) < _stuck_threshold(game):
-            continue
-        if not _at_or_beyond_frontier(game, level_label):
-            continue
-        level_key = (game, level_label)
-        if level_key in existing:
-            continue
-        if level_key in cleared_levels:
-            # Taught before. Only re-queue if Billy is dying here AGAIN (fresh streak after
-            # remediate was cleared by new deaths). Stale historical counts must not re-offer.
-            if not _still_stuck_on_level(game, level_label):
-                continue
-        state = _state_for_wall(game, level_label, rec)
-        if not state:
-            continue
-        candidates.append({
-            "game": game,
-            "level_label": level_label,
-            "death_bucket": int(rec.get("death_bucket", 0)),
-            "death_x": int(rec.get("last_death_x", 0)),
-            "deaths": int(rec.get("deaths", 0)),
-            "state": state,
-            "source": "stuck.json",
-        })
-
-    # One wall per game — the level Billy has died at most on (his real next wall).
-    by_game: dict[str, dict] = {}
-    for c in _dedupe_walls_by_level(candidates):
-        g = c["game"]
-        if g not in by_game or c["deaths"] > by_game[g]["deaths"]:
-            by_game[g] = c
-    return list(by_game.values())
-
-
-def _wall_is_stale(req: dict) -> bool:
-    """True when this wall was already taught and Billy is not stuck there again.
-
-    Prevents demo_requests.jsonl leftovers (or re-appends from old death history) from
-    re-offering a wall the human already banked."""
-    game, label = req.get("game"), req.get("level_label")
-    if not game or not label:
-        return False
-    if (game, label) not in _read_cleared_levels():
-        return False
-    return not _still_stuck_on_level(game, label)
+        req = wall_request(wall)
+        if not Path(req["state"]).is_file():
+            req["state"] = _state_for_wall(game, wall.level_label, vars(wall))
+        if req["state"]:
+            walls.append(req)
+    return walls
 
 
 def _open_walls(games: list[str], *, persist: bool = True) -> list[dict]:
-    """Open teach queue: explicit demo requests, plus stuck.json discovery per game."""
-    game_set = set(games)
-    raw_reqs = [r for r in _read_requests() if r.get("game") in game_set]
-    stale = [r for r in raw_reqs if _wall_is_stale(r)]
-    reqs = _dedupe_walls_by_level([r for r in raw_reqs if not _wall_is_stale(r)])
-    if persist and stale:
-        # Drop taught walls from the on-disk queue so the next launch doesn't re-offer them.
-        kept = [r for r in _read_requests() if not _wall_is_stale(r)]
-        REQUESTS_FILE.write_text("".join(json.dumps(r) + "\n" for r in kept))
-        print(f"  [remix] dropped {len(stale)} already-taught wall(s) from the queue "
-              f"(Billy owns those lines; re-queue only if he dies there again).")
-    covered = {r.get("game") for r in reqs}
-    need_discovery = [g for g in games if g not in covered]
-    discovered = _discover_walls(need_discovery) if need_discovery else []
-    walls = reqs + discovered
-    if not walls:
-        return []
-
-    if persist and discovered:
-        config.ensure_dirs()
-        from billy.stuck_trainer import StuckRecord, StuckRemedy, notify_remix_wall
-        with REQUESTS_FILE.open("a") as f:
-            for r in discovered:
-                f.write(json.dumps(r) + "\n")
-                notify_remix_wall(
-                    r["game"],
-                    StuckRemedy(kind="frame_search", level_label=r["level_label"],
-                                death_x=int(r["death_x"]), goal_x=int(r["death_x"]) + 100),
-                    StuckRecord(level_label=r["level_label"],
-                                death_bucket=int(r["death_bucket"]),
-                                deaths=int(r["deaths"]), last_death_x=int(r["death_x"])))
-        print(f"  [remix] queued {len(discovered)} stuck wall(s) from Billy's death log.")
+    """What there is to teach: the place he's stuck at now, whatever he asked for before. A request for
+    a place he has got past, or been taught, is dropped. One for a level his log has never heard of
+    stands, since nothing says otherwise."""
+    walls = _discover_walls(games)
+    on_file = _read_requests()
+    known = {(rec.game, rec.level_label) for rec in StuckTracker().records.values()}
+    for r in on_file:
+        game, label = r.get("game"), r.get("level_label")
+        if (game in games and not {(game, label), ("", label)} & known
+                and all(w["game"] != game for w in walls)):
+            walls.append(r)
+    kept = [r for r in on_file if r.get("game") not in games] + walls
+    if persist and kept != on_file:
+        write_requests(kept, REQUESTS_FILE)
+        places = {(w["game"], w["level_label"]) for w in kept}
+        for r in on_file:
+            if (r.get("game"), r.get("level_label")) not in places:
+                print(f"  [remix] {r.get('game')} {r.get('level_label')} isn't stopping Billy any "
+                      f"more — dropped that request.")
     return walls
 
 
@@ -363,10 +167,8 @@ def _resolve_request(req: dict) -> None:
     immediately re-queue the same wall. New deaths after this clear `remediated` and can
     re-open the wall if Billy is truly stuck again."""
     game, label = req.get("game"), req.get("level_label")
-    kept = [r for r in _read_requests()
-            if not (r.get("game") == game and r.get("level_label") == label)]
-    REQUESTS_FILE.write_text("".join(json.dumps(r) + "\n" for r in kept))
-    config.ensure_dirs()
+    write_requests([r for r in _read_requests()
+                    if not (r.get("game") == game and r.get("level_label") == label)], REQUESTS_FILE)
     if CLEARED_FILE.is_file() and CLEARED_FILE.stat().st_size:
         raw = CLEARED_FILE.read_bytes()
         if raw[-1:] != b"\n":
@@ -376,7 +178,6 @@ def _resolve_request(req: dict) -> None:
         f.write(json.dumps(req) + "\n")
     if game and label:
         try:
-            from billy.stuck_trainer import StuckTracker
             n = StuckTracker().mark_level_remediated(str(game), str(label))
             if n:
                 print(f"     ⇒ stuck log: marked {label} remediated ({n} bucket(s)) — "
@@ -584,8 +385,9 @@ def _observe(session, game):
 # SCOUT: let Billy play each game himself from his checkpoint, so he surfaces his current wall.
 # ---------------------------------------------------------------------------------------------
 def _scout(game_key: str, attempts: int) -> str:
-    """Run Billy headless from his furthest checkpoint; he files a demo request at any wall his
-    own search + self-training can't pass. Returns the furthest level label reached."""
+    """Run Billy headless from his furthest checkpoint until he's stuck: he files the demo request
+    himself, for a place his own search + self-training can't pass. Gives up looking after `attempts`,
+    or SCOUT_SECONDS. Returns the furthest level label reached."""
     os.environ["BILLY_HEADLESS"] = "1"
     os.environ.setdefault("BILLY_TURBO", "1")
     from billy.abstractions import BootError
@@ -603,9 +405,12 @@ def _scout(game_key: str, attempts: int) -> str:
             director.resume_from_checkpoint()
         except Exception:
             pass                                    # no checkpoint yet — scout from the start
+        until = time.monotonic() + SCOUT_SECONDS
         try:
             for n in range(1, attempts + 1):
                 director.run_attempt(n)
+                if director.work_on_wall(n) or time.monotonic() > until:
+                    break
         finally:
             if getattr(director, "pool", None) is not None:
                 director.pool.close()
@@ -731,7 +536,7 @@ def _teach_wall(req: dict, *, session=None) -> bool:
     goal = game.remix_goal(req)
     wall_at = game.remix_wall_at(req)
     print(f"\n{'═' * 64}\n  ▶  {game_key} · {label}  —  Billy's wall at {wall_at} "
-          f"({req.get('deaths', '?')} deaths)\n     GOAL: {goal} — "
+          f"(it has cost him {req.get('deaths', '?')} lives)\n     GOAL: {goal} — "
           f"clear it and Billy learns the line.\n{'═' * 64}")
     # Try preferred req state, then other safe auto-states, then level-start checkpoint.
     candidates = _safe_approach_candidates(label, death_x, str(req.get("state", "") or ""))
@@ -779,9 +584,8 @@ def _teach_wall(req: dict, *, session=None) -> bool:
         pad = session.reopen_joystick()
         print("     🎮 controller ready." if pad
               else "     ⌨  keyboard (arrows / Z / X / Tab).")
-        print("     👉 Click the GAME window, then press an arrow (or Z) to take control.")
-        print("     💡 You should be STOPPED on solid ground with runway — not mid-air or "
-              "sprinting into a pit.")
+        print("     👉 Click the GAME window, then press an arrow (or Z) to take control. "
+              "The game waits for you.")
 
         # Bank EVERY clean crossing in the try budget, not just the first. A second, faster or
         # further line replaces the banked one (cache force=True / tape frontier) — Billy keeps
@@ -839,19 +643,20 @@ def _play_wall(session, game, req: dict):
     session.teleop_reset()
     goal = game.remix_goal(req)
 
-    # 1) Wait for you to take the controller. The window stays live via neutral steps, but the
-    #    goal is NOT armed and nothing is recorded — so the drop-in's coast can't auto-win.
+    # 1) Wait for you to take the controller, with the game standing still: these are dangerous
+    #    places, and an enemy could get you before you had found the keys.
     session.set_overlay(["YOUR TURN — take the controller", goal,
-                         "move / press a button to begin   ·   ESC = skip"])
+                         "frozen until you press a button   ·   ESC = skip"])
+    session.teleop_step(0)                         # one frame, to show where you are
     armed = False
-    for _ in range(60 * 30):                       # up to 30s to take control
+    for _ in range(60 * 60):                       # up to a minute to take control
         mask, finish, abort = session.teleop_poll()
         if abort:
             return "skip", 0.0, [], None, None
-        session.teleop_step(mask)                  # your input from the very first frame
         if mask:                                   # ENTER alone must not arm (was instant-win)
             armed = True
             break
+        session.teleop_wait()
     if not armed:
         return "afk", 0.0, [], None, None
 
@@ -909,8 +714,9 @@ def _bank(game, session, start_state: bytes, start_obs, plan, *,
         return False
     game_key = str(getattr(game, "cli_name", "") or (req or {}).get("game", ""))
     cache = SolutionCache(path=SOLUTIONS_FILE, game_id=game_key or "smb")
-    key = bank_demo(cache, start_obs, plan, result.end_progress)
-    print(f"     ⇒ 🧠 Billy learned it — banked at {key} (reach {result.end_progress}).")
+    key = bank_demo(cache, start_obs, plan, result.reach)
+    far = "on to the next area" if result.moved_on else f"reach {result.end_progress}"
+    print(f"     ⇒ 🧠 Billy learned it — banked at {key} ({far}).")
     _bank_tape(game, start_obs, start_state, plan, result, source)
     _write_bc_seed(game_key, start_obs, start_state, plan, result, game)
     try:
@@ -942,7 +748,7 @@ def _bank_tape(game, start_obs, entry_state: bytes, plan, result, source: str) -
         return False
     try:
         from billy.knowledge.tape import TapeLibrary
-        tapes = TapeLibrary()
+        tapes = TapeLibrary(game_id=str(getattr(game, "cli_name", "") or ""))
         clears = tuple(result.end_level_key) != tuple(start_obs.level_key)
         tapes.put(start_obs.level_key, plan, result.end_progress,
                   clears_level=clears, entry_state=entry_state)
@@ -1082,7 +888,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Billy Mitchell Remix — teach his next wall, per game.")
     p.add_argument("--only", default="", help="comma-separated game keys (default: all campaign games)")
     p.add_argument("--no-scout", action="store_true", help="skip scouting; teach walls already on file")
-    p.add_argument("--scout-attempts", type=int, default=2, help="attempts per game while scouting")
+    p.add_argument("--scout-attempts", type=int, default=6,
+                   help="most attempts per game while scouting (he stops as soon as he's stuck)")
     p.add_argument("--list", action="store_true", help="show Billy's frontier + open walls and exit")
     args = p.parse_args(argv)
 
@@ -1104,34 +911,29 @@ def main(argv: list[str] | None = None) -> int:
     print("🎮  BILLY MITCHELL — REMIX\n    Teach Billy past his next wall in each game. "
           "He keeps every line you show him.\n")
 
-    # 1) SCOUT — let Billy find his current walls (headless, quick).
-    if not args.no_scout:
-        print("  Scouting… (Billy plays each game himself to find where he's stuck)")
-        for g in games:
+    teaching = os.environ.get("REMIX_SCOUT_ONLY") != "1"
+    ready = [g for g in games if _game(g).takes_demos]
+    for g in games:
+        if g not in ready:
+            print(f"  {g}: Billy can't learn from a demo there yet, so he won't ask for one.")
+    asked = {w["game"] for w in _open_walls(ready)}
+    taught = 0
+    for g in sorted(ready, key=lambda g: g not in asked):   # where he's already asked for help first
+        if g not in asked and not args.no_scout:
+            print(f"\n  Scouting {g}… (Billy plays until he's stuck, or for a minute or two)")
             before = _furthest(g)[0]
             reached = _scout(g, args.scout_attempts)
             print(f"    · {g:<9} reached {reached}"
                   + (f"  (was {before})" if reached != before else ""))
+        if teaching:
+            taught += _teach_game(g, scout_attempts=args.scout_attempts, rescout=not args.no_scout)
 
-    # 2) TEACH — the human clears each open wall (needs a window).
-    walls = _open_walls(games)
-    if not walls:
-        print("\n  No open walls right now — Billy is cruising, or every stuck spot lacks a "
-              "savestate to drop you in. Run with more --scout-attempts, or capture a state "
-              "with teleop.py / teleop_zelda.py capture.")
-        _scoreboard(games, 0)
-        return 0
-    if os.environ.get("REMIX_SCOUT_ONLY") == "1":
-        print(f"\n  {len(walls)} wall(s) waiting — run without REMIX_SCOUT_ONLY to teach them.")
-        _scoreboard(games, 0)
-        return 0
-
-    print(f"\n  Billy needs help at {len(walls)} wall(s). Take the controller — and after each "
-          f"line, he re-scouts to find his NEXT wall, so one sitting marches him forward.")
-    taught = 0
-    for g in games:
-        taught += _teach_game(g, scout_attempts=args.scout_attempts, rescout=not args.no_scout)
-
+    waiting = len(_open_walls(ready))
+    if waiting and not teaching:
+        print(f"\n  {waiting} wall(s) waiting — run without REMIX_SCOUT_ONLY to teach them.")
+    elif not waiting and not taught:
+        print("\n  Billy isn't stuck anywhere right now: he's still getting further on his own. "
+              "Let him play, and he'll ask when he needs you.")
     _scoreboard(games, taught)
     return 0
 

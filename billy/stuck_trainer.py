@@ -1,13 +1,15 @@
-"""Auto-Stuck Trainer — closed-loop self-improvement when Billy hits the same wall repeatedly.
+"""Where Billy is stuck, and what he does about it.
 
-When deaths cluster at a hazard bucket without frontier advance, this module:
-  1. Auto-captures approach savestates from live play (phase-accurate for timing hazards)
-  2. Runs extended offline search from those + known bootstrap states
-  3. Banks only verified survivors (lift_cacheable / pit_cacheable gates)
-  4. Optionally quick-trains a section sub-policy when search finds partial progress
+`StuckTracker` keeps count of the lives that ended at each spot since he last got past it. The spot that
+is stopping him NOW is his wall (`StuckTracker.wall`): the one place he works on between attempts and,
+when that fails, asks a human to show him. Getting past a spot takes it off the list, however many lives
+it once cost.
 
-This closes the loop from "stuck for 2 days" → "deaths trigger training → banks → compounds"
-without manual train_section.py / savestate capture scripts.
+For a wall, this module:
+  1. Runs extended offline search from captured approach + known bootstrap states
+  2. Banks only verified survivors (lift_cacheable / pit_cacheable gates)
+  3. Optionally quick-trains a section sub-policy when search finds partial progress
+  4. Files the demo request (`request_demo`), one per game, that Remix picks up
 """
 from __future__ import annotations
 
@@ -15,7 +17,8 @@ import json
 import os
 import platform
 import subprocess
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -38,12 +41,6 @@ def _demo_requests_file() -> Path:
     return config.DATA_DIR / "demo_requests.jsonl"
 
 
-# Module-level names kept for importers; prefer the helpers above when DATA_DIR may change.
-_STUCK_FILE = config.DATA_DIR / "stuck.json"
-_AUTO_STATE_DIR = config.DATA_DIR / "rl" / "states" / "auto"
-_DEMO_REQUESTS_FILE = config.DATA_DIR / "demo_requests.jsonl"
-
-
 @dataclass(frozen=True)
 class StuckRemedy:
     """Game-defined recipe for breaking a recurring hazard stall."""
@@ -63,15 +60,20 @@ class StuckRecord:
     level_label: str
     death_bucket: int
     game: str = ""              # cli_name scope — smb vs smb_lost no longer collide on "1-1"
-    deaths: int = 0
+    deaths: int = 0             # lives that ended here since he last got past it
     last_death_x: int = 0
-    frontier_at_first: int = 0
     remediated: bool = False
-    captured_states: list[str] = field(default_factory=list)
+    captured_states: list[str] = field(default_factory=list)   # approaches for the offline search
+    area: list = field(default_factory=list)   # Observation.place: progress restarts in each area
+    last_at: float = 0.0        # when a life last ended here; 0 = logged before this was kept
+    solved: bool = False        # he worked out a way past after the latest one
+    way_in: str = ""            # savestate a human can start a demo from
 
 
 class StuckTracker:
-    """Cross-attempt death clustering — persists so progress compounds session-to-session."""
+    """Lives lost at each spot since Billy last got past it — persists from session to session."""
+
+    NEAR = config.CACHE_BUCKET_PX * 2   # lives that end this close together ended at the same thing
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else _stuck_file()
@@ -85,26 +87,59 @@ class StuckTracker:
     def _key(self, game: str, level_label: str, death_x: int) -> tuple[str, str, int]:
         return game, level_label, self.death_bucket(death_x)
 
-    def note_death(self, game: str, level_label: str, death_x: int, frontier: int) -> StuckRecord:
+    def note_death(self, game: str, level_label: str, death_x: int, frontier: int, *,
+                   area: tuple = (), lives: int = 1) -> StuckRecord:
+        """A life ended here (a death, or a dead end). `frontier` is the furthest this life STOOD in the
+        area: whatever lies well behind it is beaten. Not how far he flew, nor how far some search claims
+        to reach; both have wiped the count at places he couldn't pass."""
+        self.passed(game, level_label, area, upto=frontier)
         key = self._key(game, level_label, death_x)
-        rec = self.records.get(key)
-        if rec is None:
-            rec = StuckRecord(level_label=level_label, death_bucket=key[2],
-                              game=game, frontier_at_first=frontier)
-            self.records[key] = rec
-        if rec.remediated:
-            # Fresh failure after a teach / auto-remedy — start a new death streak.
-            rec.remediated = False
-            rec.deaths = 1
-            rec.frontier_at_first = frontier
-        else:
-            rec.deaths += 1
-        rec.last_death_x = death_x
-        if frontier > rec.frontier_at_first + config.CACHE_BUCKET_PX * 2:
-            rec.deaths = 0
-            rec.remediated = False
+        rec = self.records.setdefault(key, StuckRecord(level_label, key[2], game))
+        if rec.remediated or not rec.last_at or rec.area != list(area):
+            # Taught since, logged before dates were kept, or the same x somewhere else: count afresh.
+            rec.remediated, rec.deaths = False, 0
+        rec.deaths += lives
+        rec.last_death_x, rec.area = death_x, list(area)
+        rec.last_at, rec.solved = time.time(), False
         self._save()
         return rec
+
+    def passed(self, game: str, level_label: str, area: tuple | None = None, *,
+               upto: int | None = None) -> None:
+        """He got past this area (None = the whole level), or past the part of it well behind `upto`:
+        nothing there is stopping him any more."""
+        for rec in self.records.values():
+            if (rec.game == game and rec.level_label == level_label
+                    and (area is None or rec.area == list(area))
+                    and (upto is None or rec.last_death_x + self.NEAR <= upto)):
+                rec.deaths = 0
+        self._save()
+
+    def note_solved(self, game: str, level_label: str, death_x: int) -> None:
+        rec = self.records.get(self._key(game, level_label, death_x))
+        if rec is not None:
+            rec.solved = True
+            self._save()
+
+    def note_way_in(self, game: str, level_label: str, death_x: int, state_path: str) -> None:
+        rec = self.records.get(self._key(game, level_label, death_x))
+        if rec is not None:
+            rec.way_in = state_path
+            self._save()
+
+    def wall(self, game: str, *, threshold: int) -> StuckRecord | None:
+        """The place that's stopping Billy NOW in this game, or None. Of the spots that have ended
+        `threshold` lives since he last got past them, it's the one that ended a life most recently.
+        One he has just worked out gets twice as long, to try the answer first."""
+        counted = [r for r in self.records.values()
+                   if r.game == game and r.last_at and r.deaths and not r.remediated]
+        for rec in sorted(counted, key=lambda r: r.last_at, reverse=True):
+            near = [r for r in counted if (r.level_label, r.area) == (rec.level_label, rec.area)
+                    and abs(r.last_death_x - rec.last_death_x) <= self.NEAR]
+            lives = sum(r.deaths for r in near)
+            if lives >= threshold * (2 if rec.solved else 1):
+                return replace(rec, deaths=lives, last_death_x=max(r.last_death_x for r in near))
+        return None
 
     def note_capture(self, game: str, level_label: str, death_x: int, state_path: str) -> None:
         key = self._key(game, level_label, death_x)
@@ -127,12 +162,11 @@ class StuckTracker:
         return None
 
     def mark_remediated(self, game: str, level_label: str, death_x: int) -> None:
-        key = self._key(game, level_label, death_x)
-        rec = self.records.get(key)
-        if rec:
-            rec.remediated = True
-            rec.deaths = 0
-            self._save()
+        for rec in self.records.values():
+            if (rec.game == game and rec.level_label == level_label
+                    and abs(rec.last_death_x - death_x) <= self.NEAR):
+                rec.remediated, rec.deaths = True, 0
+        self._save()
 
     def mark_level_remediated(self, game: str, level_label: str) -> int:
         """Mark every death-bucket on this level as taught/fixed (Remix success).
@@ -178,9 +212,12 @@ class StuckTracker:
                 "death_bucket": rec.death_bucket,
                 "deaths": rec.deaths,
                 "last_death_x": rec.last_death_x,
-                "frontier_at_first": rec.frontier_at_first,
                 "remediated": rec.remediated,
                 "captured_states": rec.captured_states,
+                "area": rec.area,
+                "last_at": rec.last_at,
+                "solved": rec.solved,
+                "way_in": rec.way_in,
             })
         self.path.write_text(json.dumps(rows, indent=0))
 
@@ -217,21 +254,17 @@ def capture_approach_snapshot(session, observe, snap: bytes, out_path: str,
 
 
 def collect_auto_states(level_label: str, record: StuckRecord) -> list[str]:
-    """All auto-captured + recorded savestates for a stuck hazard."""
-    paths: list[str] = []
-    seen: set[str] = set()
-    for p in record.captured_states:
-        if os.path.isfile(p) and p not in seen:
-            paths.append(p)
-            seen.add(p)
+    """All auto-captured + recorded savestates for a stuck hazard. A state only works in the game it
+    came from; the ones loose in auto/ date from before games were kept apart, and are Mario 1's."""
+    paths = [p for p in record.captured_states if os.path.isfile(p)]
     label = level_label.replace("-", "_")
-    if _AUTO_STATE_DIR.is_dir():
-        for p in sorted(_AUTO_STATE_DIR.glob(f"{label}_d*.state")):
-            s = str(p)
-            if s not in seen:
-                paths.append(s)
-                seen.add(s)
-    return paths
+    folders = [_auto_state_dir() / (record.game or "smb")]
+    if record.game in ("", "smb"):
+        folders.append(_auto_state_dir())
+    for folder in folders:
+        if folder.is_dir():
+            paths += [str(p) for p in sorted(folder.glob(f"{label}_d*.state"))]
+    return list(dict.fromkeys(paths))
 
 
 def _search_from_state(session, observe, state_path: str, remedy: StuckRemedy,
@@ -249,15 +282,20 @@ def _search_from_state(session, observe, state_path: str, remedy: StuckRemedy,
     lk = obs.level_key
 
     if remedy.kind == "frame_search":
-        os.environ.setdefault("BILLY_LIFT_FRAME_SEARCH", "1")
+        asked_for = os.environ.get("BILLY_LIFT_FRAME_SEARCH")
+        os.environ["BILLY_LIFT_FRAME_SEARCH"] = asked_for or "1"      # between attempts there is time for it
         os.environ["BILLY_LIFT_SEARCH_DEPTH"] = os.environ.get(
             "BILLY_STUCK_SEARCH_DEPTH", "8")
         os.environ["BILLY_LIFT_SEARCH_BEAM"] = os.environ.get(
             "BILLY_STUCK_SEARCH_BEAM", "48")
         os.environ["BILLY_LIFT_IDLE_MAX"] = os.environ.get(
             "BILLY_STUCK_IDLE_MAX", "240")
-        plan, reach, crossed = hooks.try_frame_search(
-            session, observe, obs, deep=True, min_gain=min_gain)
+        try:
+            plan, reach, crossed = hooks.try_frame_search(
+                session, observe, obs, deep=True, min_gain=min_gain)
+        finally:
+            if asked_for is None:
+                del os.environ["BILLY_LIFT_FRAME_SEARCH"]
         if plan and hooks.learn_cacheable(remedy.level_label, remedy.death_x, reach):
             return plan, start_x, reach, lk
         return None, start_x, reach, lk
@@ -399,70 +437,91 @@ def remediate(session, observe, cache: SolutionCache, hooks,
     return RemediationResult(success=False)
 
 
-def auto_state_path(level_label: str, death_x: int, approach_x: int) -> str:
-    """Deterministic path for an auto-captured approach savestate."""
-    label = level_label.replace("-", "_")
+def auto_state_path(level_label: str, death_x: int, approach_x: int, game: str = "") -> str:
+    """Deterministic path for an approach savestate."""
+    label = level_label.replace("-", "_").replace(" ", "_")
     bucket = death_x // config.CACHE_BUCKET_PX
-    return str(_AUTO_STATE_DIR / f"{label}_d{bucket}_x{approach_x}.state")
+    return str(_auto_state_dir() / game / f"{label}_d{bucket}_x{approach_x}.state")
 
 
-def notify_remix_wall(game_name: str, remedy: StuckRemedy, record: StuckRecord) -> None:
-    """Surface a filed wall for the human: one-line inbox + macOS notification."""
+def save_way_in(state: bytes, game: str, level_label: str, death_x: int) -> str:
+    """Keep the savestate a human starts a demo of this spot from: one per spot, always the latest."""
+    label = level_label.replace("-", "_").replace(" ", "_")
+    out = _auto_state_dir() / game / f"{label}_d{death_x // config.CACHE_BUCKET_PX}_way_in.state"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(state)
+    return str(out)
+
+
+# --- asking a human -----------------------------------------------------------------------
+def read_requests(requests_file: Path | None = None) -> list[dict]:
+    requests_file = requests_file or _demo_requests_file()
+    if not requests_file.is_file():
+        return []
+    out = []
+    for line in requests_file.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return out
+
+
+def write_requests(rows: list[dict], requests_file: Path | None = None) -> None:
+    """Save the open requests, and the same list in words in data/remix_inbox.txt."""
     config.ensure_dirs()
+    (requests_file or _demo_requests_file()).write_text(
+        "".join(json.dumps(r) + "\n" for r in rows))
     inbox = config.DATA_DIR / "remix_inbox.txt"
-    line = (f"Billy needs you at {game_name} {remedy.level_label} "
-            f"(x≈{remedy.death_x}, {record.deaths} deaths)")
-    inbox.write_text(line + "\n")
+    if rows:
+        inbox.write_text("".join(
+            f"Billy needs you at {r.get('game')} {r.get('level_label')} (x≈{r.get('death_x')}, "
+            f"cost him {r.get('deaths', '?')} lives)\n" for r in rows))
+    else:
+        inbox.unlink(missing_ok=True)
+
+
+def _tell_the_mac(message: str) -> None:
     if platform.system() != "Darwin":
         return
-    msg = f"Billy needs you at {game_name} {remedy.level_label}"
     try:
         subprocess.run(
-            ["osascript", "-e", f'display notification "{msg}" with title "Billy Mitchell"'],
+            ["osascript", "-e", f'display notification "{message}" with title "Billy Mitchell"'],
             check=False, timeout=5, capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
 
-def request_demo(game_name: str, remedy: StuckRemedy, record: StuckRecord,
-                 state_paths: list[str], *, requests_file: Path | None = None) -> str | None:
-    """The final remedy: every autonomous tier failed here — ask the human for ONE demo.
+def wall_request(wall: StuckRecord) -> dict:
+    return {"game": wall.game, "level_label": wall.level_label, "death_bucket": wall.death_bucket,
+            "death_x": wall.last_death_x, "deaths": wall.deaths, "state": wall.way_in}
 
-    Pull-based teaching: Billy only requests a demo where search, pit/frame search, and section
-    training have ALL missed, so the human's time is spent exactly where it multiplies. Appends a
-    request to data/demo_requests.jsonl (deduped per hazard) and prints the ready-to-run teleop
-    command. A banked demo flows through the same verify gate as any search survivor.
-    """
-    if not state_paths:
-        return None
-    # The furthest approach state gives the human the shortest runway to play.
-    def _approach_x(p: str) -> int:
-        stem = Path(p).stem
-        try:
-            return int(stem.rsplit("_x", 1)[1])
-        except (IndexError, ValueError):
-            return 0
-    state = max(state_paths, key=_approach_x)
 
-    requests_file = requests_file or _DEMO_REQUESTS_FILE
-    key = {"game": game_name, "level_label": remedy.level_label,
-           "death_bucket": StuckTracker.death_bucket(remedy.death_x)}
-    existing = []
-    if requests_file.is_file():
-        for line in requests_file.read_text().splitlines():
-            if line.strip():
-                existing.append(json.loads(line))
-    if any(all(e.get(k) == v for k, v in key.items()) for e in existing):
-        return state   # already requested — don't spam
-    config.ensure_dirs()
-    with requests_file.open("a") as f:
-        f.write(json.dumps({**key, "death_x": remedy.death_x, "deaths": record.deaths,
-                            "state": state}) + "\n")
-    notify_remix_wall(game_name, remedy, record)
-    cmd = (f".venv/bin/python teleop.py play --game {game_name} "
-           f"--from-state {state} --bank")
-    print(f"\n  [stuck] 🙋 BILLY REQUESTS A DEMO — {remedy.level_label} x≈{remedy.death_x}: "
-          f"{record.deaths} deaths and self-training hasn't cracked it.")
-    print(f"  [stuck]    Teach him once (a window opens; play past the hazard, it auto-banks):")
-    print(f"  [stuck]    {cmd}\n")
-    return state
+def request_demo(game_name: str, wall: StuckRecord, *, requests_file: Path | None = None) -> bool:
+    """The final remedy: nothing Billy tried gets him past his wall, so ask the human for ONE demo.
+
+    There is one open request per game, for the place that's stopping him now: a new wall replaces the
+    last request, and asking again for the same one just keeps it fresh. True if this is a new ask."""
+    rows = read_requests(requests_file)
+    same = any(r.get("game") == game_name and r.get("level_label") == wall.level_label
+               and abs(int(r.get("death_x", 0)) - wall.last_death_x) <= StuckTracker.NEAR
+               for r in rows)
+    write_requests([r for r in rows if r.get("game") != game_name]
+                   + [{**wall_request(wall), "game": game_name}], requests_file)
+    if same:
+        return False
+    _tell_the_mac(f"Billy needs you at {game_name} {wall.level_label}")
+    print(f"\n  [stuck] 🙋 BILLY NEEDS YOU — {wall.level_label} x≈{wall.last_death_x} has cost him "
+          f"{wall.deaths} lives and he can't work it out.")
+    print("  [stuck]    Show him once, and he keeps your line:")
+    print(f"  [stuck]    .venv/bin/python remix.py --no-scout --only {game_name}\n")
+    return True
+
+
+def withdraw_requests(game_name: str, *, requests_file: Path | None = None) -> None:
+    """He got past what he asked about."""
+    rows = read_requests(requests_file)
+    kept = [r for r in rows if r.get("game") != game_name]
+    if len(kept) < len(rows):
+        write_requests(kept, requests_file)
+        print(f"  [stuck] 💪 got past it himself — he doesn't need your help in {game_name} any more")

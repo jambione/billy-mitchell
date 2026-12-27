@@ -54,6 +54,9 @@ class _FakeSession:
 
 
 class _FakeGame:
+    def remix_moved_on(self, start_key, end_key):
+        return False
+
     def observe(self, frame, ram, rgb=None):
         # frame doubles as progress here; death flagged out-of-band via session in the test wrapper
         return Observation(frame=frame, progress=frame, score=0, level_label="overworld #121",

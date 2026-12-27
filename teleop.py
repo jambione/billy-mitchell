@@ -184,7 +184,7 @@ def cmd_play(args: argparse.Namespace) -> int:
 
     if args.bank:
         cache = SolutionCache(path=SOLUTIONS_FILE, game_id=args.game)
-        key = bank_demo(cache, start_obs, plan, result.end_progress)
+        key = bank_demo(cache, start_obs, plan, result.reach)
         print(f"[teleop] BANKED to {SOLUTIONS_FILE} at key {key} (reach {result.end_progress}). "
               f"Next autonomous run will replay it.")
         # Third artifact from the same demo: a transferable sequence Skill — the maneuver seeds
@@ -203,7 +203,7 @@ def cmd_play(args: argparse.Namespace) -> int:
         # cleared=True when the demo ended in a level/screen transition (the auto-finish case).
         from billy.knowledge.tape import TapeLibrary
         crossed = tuple(result.end_level_key) != tuple(start_obs.level_key)
-        tapes = TapeLibrary()
+        tapes = TapeLibrary(game_id=args.game)
         tapes.put(start_obs.level_key, plan, result.end_progress, clears_level=crossed)
         print(f"[teleop] TAPED for {start_obs.level_label} "
               f"(frontier {result.end_progress}, clears={crossed}) — a verified tape replays "
@@ -310,7 +310,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     if getattr(ctrl, "SPIN", 0):
         roles.insert(2, ("SPIN", "SPIN — SMW spin jump (optional)"))
 
-    mapping: dict = {"use_hat": hat_rests_centered, "invert_x": False, "invert_y": False,
+    mapping: dict = {"pad": st["name"], "use_hat": hat_rests_centered, "invert_x": False, "invert_y": False,
                      "deadzone": round(min(0.6, max(0.35, abs(rest_x) + 0.2,
                                                     abs(rest_y) + 0.2)), 2)}
     taken: set[int] = set()

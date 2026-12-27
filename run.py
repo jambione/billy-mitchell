@@ -6,6 +6,10 @@ The emulator now runs in-process via stable-retro (one-time setup: ./emulator/se
     python run.py --attempts 5 --no-llm           # pure reflex run (no Billy/Coach)
     python run.py --game smb_lost --seed-skills    # SMB2-Japan, seeded with SMB transfer skills
     BILLY_HEADLESS=1 python run.py ...             # no window (fast benchmarks)
+    python run.py --game psii                      # by the guide, no window; press w for one (or --watch)
+    python run.py --game metroid                   # the same way
+    python run.py --game zelda                     # the same way, both quests
+    python run.py --skills                         # what he can do, and in which games
 """
 from __future__ import annotations
 
@@ -13,8 +17,9 @@ import argparse
 import sys
 
 from billy import config, llm
-from billy.abstractions import BootError
+from billy.abstractions import BootError, Game
 from billy.director import Director
+from billy.games.metroid import MetroidGame
 from billy.games.smb import SmbGame
 from billy.games.smb_lost import SmbLostGame
 from billy.games.pixel import PixelPlatformerGame
@@ -25,7 +30,7 @@ from billy.games.zelda import ZeldaGame
 from billy.knowledge import KnowledgeBase, SkillLibrary
 
 GAMES = {"smb": SmbGame, "smb_lost": SmbLostGame, "zelda": ZeldaGame, "smw": SmwGame,
-         "pixel": PixelPlatformerGame, "shmup": ShmupGame, "psii": PsiiGame}
+         "pixel": PixelPlatformerGame, "shmup": ShmupGame, "psii": PsiiGame, "metroid": MetroidGame}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="skip walkthrough ingestion/usage (walkthrough/<SYSTEM>/<game>)")
     p.add_argument("--fresh", action="store_true",
                    help="wipe learned lessons, solution cache AND skills before starting")
+    p.add_argument("--from-start", action="store_true",
+                   help="zelda, psii, metroid: from the beginning of the game, with everything he has learned")
     p.add_argument("--resume", action="store_true",
                    help="start at the furthest level-start checkpoint saved by a previous "
                         "session (the march toward game completion continues instead of "
@@ -51,16 +58,38 @@ def main(argv: list[str] | None = None) -> int:
                    help="enable hazard-scoped RL sub-policies (e.g. 1-3's platform/lift chain): "
                         "they SEED micro-search with a learned crossing candidate, which search "
                         "still verifies and the cache banks — the reflex/cache/search loop is unchanged")
+    p.add_argument("--skills", action="store_true", help="list what Billy can do and in which games, and stop")
+    p.add_argument("--minutes", type=float, default=None,
+                   help="games played by their guide (psii, metroid, zelda): stop after about this long (default: play on until "
+                        "he's done, needs help, or q)")
+    p.add_argument("--watch", action="store_true",
+                   help="games played by their guide: open a window right away (it can be closed and reopened)")
+    p.add_argument("--by-search", action="store_true",
+                   help="psii, zelda: explore by search and reflex, the way the other games are played, not by the guide")
     args = p.parse_args(argv)
 
     config.ensure_dirs()
+    if args.skills:
+        from billy import skills
+        print(skills.report({name: g().skilled_players() for name, g in GAMES.items()}))
+        library = SkillLibrary().skills
+        print(f"\nBesides these he has {len(library)} tactics that seed his searches in the platform games "
+              f"(data/{config.SKILLS_FILE.name}).")
+        return 0
+    if args.by_search and not GAMES[args.game].by_search:
+        p.error(f"he plays {GAMES[args.game].name} only by its guide")
+    if not args.by_search and GAMES[args.game].by_the_guide is not Game.by_the_guide:
+        from billy import guided
+        if args.fresh:
+            guided.forget(args.game)
+        return guided.run(GAMES[args.game](), args.game, args.attempts, args.minutes, args.watch, args.from_start)
     use_llm = not args.no_llm
     if use_llm and not llm.health():
         print(f"[warn] LM Studio unreachable at {config.LMSTUDIO_BASE_URL} — "
               f"Billy will improvise with fallbacks (load a model to fix).")
     if args.fresh:
         for f in (config.LESSONS_FILE, config.SOLUTIONS_FILE, config.SKILLS_FILE,
-                  config.TAPES_FILE):
+                  config.TAPES_FILE, config.LESSON_PATHS_FILE):
             if f.exists():
                 f.unlink()
         print("[run] wiped prior lessons + solution cache + skills; Billy starts from scratch.")

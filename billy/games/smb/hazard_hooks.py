@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 
-from ...abstractions import Observation, Plan, Step
+from ...abstractions import Observation, Plan, Step, in_the_air
 from ...hazard_hooks import HazardHooks
 from ...stuck_trainer import StuckRemedy
 from ...knowledge.cache import CacheEntry
@@ -94,6 +94,7 @@ def verified_pit_crossing(session, observe, plan: Plan, *, goal_x: int,
             best = max(best, obs.progress)
             coasted += 4
         ok = (not obs.dead
+              and not in_the_air(obs)
               and not getattr(obs.raw, "is_dying", False)
               and obs.progress >= goal_x
               and obs.progress > start_x + 8)
@@ -156,7 +157,9 @@ class SmbHazardHooks:
 
     def try_frame_search(self, session, observe, obs: Observation, *, deep: bool,
                          min_gain: int) -> tuple[Plan | None, int, bool]:
-        if not lift_search_zone(obs):
+        # Off unless asked for: it took some 20 seconds of every life at the lift and found nothing there, while the general
+        # search (`Director._work_past`) gets him across.
+        if os.environ.get("BILLY_LIFT_FRAME_SEARCH", "0") != "1" or not lift_search_zone(obs):
             return None, obs.progress, False
         finder = lift_crossing_search if deep else frame_lift_search
         plan, reach, crossed = finder(session, observe, min_gain=min_gain)

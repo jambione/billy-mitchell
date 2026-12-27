@@ -87,8 +87,14 @@ class SolutionCache:
     def record_hit(self, level_key: LevelKey, x: int, y: int = 0) -> None:
         e = self.get(level_key, x, y)
         if e:
-            e.hits += 1
-            self._save()
+            self.credit(e)
+
+    def credit(self, entry: CacheEntry) -> None:
+        """Count a replay on the line that ACTUALLY ran. A borrowed line (reachback, or another
+        height on the same tile) is not keyed at the player's position, so a position lookup would
+        credit nothing — or the wrong line."""
+        entry.hits += 1
+        self._save()
 
     def record_fail(self, level_key: LevelKey, x: int, y: int = 0) -> None:
         """A replayed solution didn't survive (context drifted). Drop it so search refreshes it."""

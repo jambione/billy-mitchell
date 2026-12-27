@@ -63,32 +63,6 @@ def test_load_demo_reads_teleop_format(tmp_path):
     assert plan == [Step(90, 130), Step(16, 3)]
 
 
-def test_request_demo_writes_once_and_dedups(tmp_path, monkeypatch):
-    from billy import config
-    from billy.stuck_trainer import StuckRecord, StuckRemedy, request_demo
-
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    remedy = StuckRemedy(kind="frame_search", level_label="1-3", death_x=760, goal_x=900)
-    record = StuckRecord(level_label="1-3", death_bucket=47, deaths=6, last_death_x=760)
-    states = [str(tmp_path / "1_3_d47_x700.state"), str(tmp_path / "1_3_d47_x741.state")]
-    for s in states:
-        open(s, "wb").close()
-    req = tmp_path / "demo_requests.jsonl"
-
-    got = request_demo("smb", remedy, record, states, requests_file=req)
-    assert got == states[1], "should pick the FURTHEST approach state"
-    lines = [l for l in req.read_text().splitlines() if l.strip()]
-    assert len(lines) == 1
-    inbox = tmp_path / "remix_inbox.txt"
-    assert inbox.is_file()
-    assert "smb 1-3" in inbox.read_text()
-
-    # Second call: deduped, no new line.
-    request_demo("smb", remedy, record, states, requests_file=req)
-    lines = [l for l in req.read_text().splitlines() if l.strip()]
-    assert len(lines) == 1
-
-
 def test_trim_demo_start_drops_take_control_wiggles():
     plan = [Step(2, C.mask_from_names(["left", "B"])),
             Step(10, C.mask_from_names(["right", "B"]))]
@@ -125,12 +99,3 @@ def test_collect_bc_pairs_needs_matching_game_rom():
     pairs = collect_bc_pairs_from_plan(right, plan)
     right.close()
     assert len(pairs) > 0, "smb_lost state must replay on SmbLostGame"
-
-
-def test_request_demo_no_states_is_noop(tmp_path):
-    from billy.stuck_trainer import StuckRecord, StuckRemedy, request_demo
-
-    remedy = StuckRemedy(kind="frame_search", level_label="1-3", death_x=760, goal_x=900)
-    record = StuckRecord(level_label="1-3", death_bucket=47, deaths=6)
-    assert request_demo("smb", remedy, record, [],
-                        requests_file=tmp_path / "r.jsonl") is None
